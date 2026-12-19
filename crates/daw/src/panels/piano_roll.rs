@@ -485,7 +485,7 @@ pub fn key(app: &mut App, key: &Key, modifiers: Modifiers) -> bool {
 pub fn instrument_picker(app: &App, key: &str, width: f32) -> El {
     let pattern = app.project.pattern(app.selected_pattern);
     let current = app.selected_channel.and_then(|id| app.project.channel(id)).map(|c| c.name.clone());
-    let mut choices: Vec<_> = app.project.channels.iter().map(|channel| {
+    let choices = app.project.channels.iter().map(|channel| {
         let id = channel.id;
         let count = pattern.map_or(0, |p| p.notes(id).len());
         let mut choice = Choice::new(channel.name.clone(), Message::Channel(id), Some(id) == app.selected_channel);
@@ -493,8 +493,6 @@ pub fn instrument_picker(app: &App, key: &str, width: f32) -> El {
         choice.tint = Some(crate::theme::rgb(app.project.channel_color(id)));
         choice
     }).collect();
-    choices.push(Choice::new("+ Add synth", super::channel_rack::Message::AddSynth, false));
-    choices.push(Choice::new("+ Load sample…", super::channel_rack::Message::AddSampler, false));
     widgets::select_with(key, current, "Instrument", choices, width, Some("Choose the instrument to edit in this pattern".into()))
 }
 
