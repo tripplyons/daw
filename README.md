@@ -226,6 +226,7 @@ The piano roll, playlist, and automation editor follow FL Studio's mouse scheme,
 | Right-click | Delete a note or point, or open a clip's menu |
 | Alt+click a clip | Split it at the pointer |
 | Double-click a clip | Open its pattern, automation, or audio channel |
+| Drag a playlist track name | Reorder the track and its clips at the highlighted line |
 | Click the playlist ruler | Move the start marker |
 | Drag the playlist ruler | Set the loop range; right-click the ruler to clear it |
 

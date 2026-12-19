@@ -54,6 +54,30 @@ mod tests {
     }
 
     #[test]
+    fn track_drag_respects_scroll_and_zoom_and_commits_only_on_drop() {
+        let mut app = App::boot().0;
+        app.playlist.top_track = 2;
+        app.playlist.track_height = 48.0;
+        let mut state = CanvasState::default();
+        let mut event = |event, p| send(&app, &mut state, Modifiers::empty(), event, p);
+        let press = mouse::Event::ButtonPressed(mouse::Button::Left);
+        let release = mouse::Event::ButtonReleased(mouse::Button::Left);
+        let start = Point::new(40.0, RULER_HEIGHT + 70.0);
+        let end = Point::new(HEADER_WIDTH + 20.0, start.y + 96.0);
+        assert!(matches!(event(press, start), Some(AppMessage::Playlist(Message::SelectTrack(3)))));
+        assert!(event(mouse::Event::CursorMoved { position: end }, end).is_none());
+        assert!(matches!(event(release, end), Some(AppMessage::Playlist(Message::MoveTrack { from: 3, to: 5 }))));
+        // A click still selects. The mute dot and context menu never start a drag.
+        event(press, start);
+        assert!(event(release, start).is_none());
+        assert!(matches!(event(press, Point::new(12.0, start.y)), Some(AppMessage::Playlist(Message::Mute(3)))));
+        assert!(event(release, end).is_none());
+        let menu = event(mouse::Event::ButtonPressed(mouse::Button::Right), start);
+        assert!(matches!(menu, Some(AppMessage::Menu(menu::Message::Open(menu::Item::Track(3))))));
+        assert!(event(release, end).is_none());
+    }
+
+    #[test]
     fn slight_motion_after_placing_a_clip_does_not_advance_a_grid_step() {
         let mut app = App::boot().0;
         app.project.grid = daw_model::time::Grid::Division(16);
@@ -116,6 +140,7 @@ pub(super) struct Arrangement<'a> {
 
 #[derive(Debug, Clone, Copy)]
 enum Drag {
+    Track { from: usize, start_y: f32 },
     Clips { tick: f64, track: i32 },
     Box { from: Point, to: Point, additive: bool },
     /// A press in the ruler: a click seeks to `from` on release, and a drag
@@ -141,6 +166,17 @@ impl Arrangement<'_> {
 
     fn track_y(&self, track: usize) -> f32 {
         RULER_HEIGHT + (track as f32 - self.state().top_track as f32) * self.state().track_height
+    }
+
+    /// A drop on a row takes its position. Use the same target for the
+    /// insertion line and release, including after vertical scrolling.
+    fn track_drop(&self, from: usize, start_y: f32, bounds: Rectangle, cursor: mouse::Cursor) -> Option<usize> {
+        let y = cursor.position_from(bounds.position())?.y;
+        if (y - start_y).abs() < 4.0 { return None; }
+        let last = self.app.project.playlist.tracks.len().checked_sub(1)?;
+        let y = y.min(bounds.height - 1.0).max(RULER_HEIGHT);
+        let to = (self.track_at(y) as usize).min(last);
+        (from != to).then_some(to)
     }
 
     fn tick_at(&self, x: f32) -> f64 {
@@ -430,7 +466,10 @@ impl canvas::Program for Arrangement<'_> {
                         let open = AppMessage::from(menu::Message::Open(menu::Item::Track(track)));
                         return Some(canvas::Action::publish(open).and_capture());
                     }
-                    return publish(if p.x < MUTE_WIDTH { Message::Mute(track) } else { Message::SelectTrack(track) });
+                    if *button != Button::Left { return None; }
+                    if p.x < MUTE_WIDTH { return publish(Message::Mute(track)); }
+                    state.drag = Some(Drag::Track { from: track, start_y: p.y });
+                    return publish(Message::SelectTrack(track));
                 }
                 let double = state.clicks.press(p);
                 let modifiers = state.modifiers;
@@ -463,6 +502,7 @@ impl canvas::Program for Arrangement<'_> {
                 let p = cursor.position_from(bounds.position())?;
                 let tick = self.tick_at(p.x);
                 match state.drag.as_mut()? {
+                    Drag::Track { .. } => Some(canvas::Action::request_redraw()),
                     Drag::Clips { tick: origin, track } => publish(Message::Drag {
                         ticks: tick - *origin,
                         tracks: self.track_at(p.y) - *track,
@@ -479,6 +519,10 @@ impl canvas::Program for Arrangement<'_> {
                 }
             }
             canvas::Event::Mouse(MouseEvent::ButtonReleased(_)) => match state.drag.take()? {
+                Drag::Track { from, start_y } => {
+                    let to = self.track_drop(from, start_y, bounds, cursor)?;
+                    publish(Message::MoveTrack { from, to })
+                }
                 Drag::Clips { .. } => publish(Message::End),
                 Drag::Box { from, to, additive } => publish(Message::BoxSelect {
                     from: (self.tick_at(from.x), self.track_at(from.y).max(0) as usize),
@@ -566,6 +610,16 @@ impl canvas::Program for Arrangement<'_> {
             }
         }
 
+        if let Some(Drag::Track { from, start_y }) = state.drag
+            && let Some(to) = self.track_drop(from, start_y, bounds, cursor)
+        {
+            frame.fill_rectangle(Point::new(0.0, self.track_y(from)), Size::new(size.width, th), theme::ACCENT_SOFT);
+            // Moving down inserts below the target; moving up inserts above it.
+            let edge = self.track_y(if to > from { to + 1 } else { to });
+            let y = (edge - 1.0).min(size.height - 2.0).max(RULER_HEIGHT);
+            frame.fill_rectangle(Point::new(0.0, y), Size::new(size.width, 2.0), theme::ACCENT);
+        }
+
         timeline::draw_ruler(frame, playlist.time, HEADER_WIDTH, area.width, app.project.signature);
         let loop_range = match state.drag {
             Some(Drag::Ruler { from, to }) if self.is_loop(from, to) => Some((from.min(to), from.max(to))),
@@ -601,7 +655,9 @@ impl canvas::Program for Arrangement<'_> {
     fn mouse_interaction(&self, state: &CanvasState, bounds: Rectangle, cursor: mouse::Cursor) -> mouse::Interaction {
         let Some(p) = cursor.position_in(bounds) else { return mouse::Interaction::default() };
         match (state.drag, self.hit(p)) {
-            (Some(Drag::Clips { .. }), _) => mouse::Interaction::Grabbing,
+            (Some(Drag::Clips { .. } | Drag::Track { .. }), _) => mouse::Interaction::Grabbing,
+            _ if (MUTE_WIDTH..HEADER_WIDTH).contains(&p.x) && p.y >= RULER_HEIGHT
+                && (self.track_at(p.y) as usize) < self.app.project.playlist.tracks.len() => mouse::Interaction::Grab,
             (_, Some((_, Some(_)))) => mouse::Interaction::ResizingHorizontally,
             (_, Some(_)) => mouse::Interaction::Grab,
             _ if p.x < HEADER_WIDTH || p.y < RULER_HEIGHT => mouse::Interaction::Pointer,

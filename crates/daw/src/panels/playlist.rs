@@ -5,9 +5,9 @@
 //! (either edge trims), double click opens a clip, right click opens its
 //! menu. Cmd+drag selects a box, Cmd+click adds a clip to the selection or
 //! removes it, Shift+drag copies the selection, Alt bypasses snapping, and
-//! Alt click splits a clip. Click a track name to select the track, or its
-//! dot to mute it; right click it for its menu. In the ruler, click seeks,
-//! drag sets the loop, and right click clears the loop.
+//! Alt click splits a clip. Click a track name to select it, drag it to
+//! reorder, or click its dot to mute it; right click it for its menu. In the
+//! ruler, click seeks, drag sets the loop, and right click clears the loop.
 
 use daw_engine::song::PlayMode;
 use daw_model::time::{Grid, Ticks};
@@ -136,6 +136,7 @@ pub enum Message {
     Loop(Option<(f64, f64)>),
     Mute(usize),
     SelectTrack(usize),
+    MoveTrack { from: usize, to: usize },
     AddTrack,
     DeleteTrack,
     Brush(ClipSource),
@@ -523,6 +524,25 @@ pub fn update(app: &mut App, message: Message) {
         Message::SelectTrack(track) => {
             app.playlist.selected_track = Some(track);
             app.playlist.selected.clear();
+        }
+        Message::MoveTrack { from, to } => {
+            if from == to || from.max(to) >= app.project.playlist.tracks.len() { return; }
+            app.checkpoint();
+            let playlist = &mut app.project.playlist;
+            let moved = playlist.tracks.remove(from);
+            playlist.tracks.insert(to, moved);
+            // Clips store row numbers. Shift only the rows crossed by the move.
+            for clip in &mut playlist.clips {
+                if clip.track == from {
+                    clip.track = to;
+                } else if (from..=to).contains(&clip.track) {
+                    clip.track -= 1;
+                } else if (to..=from).contains(&clip.track) {
+                    clip.track += 1;
+                }
+            }
+            app.playlist.selected_track = Some(to);
+            app.edited();
         }
         Message::FitSong => {
             let width = app.panel_width(daw_model::layout::Panel::Playlist).unwrap_or(app.window.width);

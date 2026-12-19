@@ -83,6 +83,7 @@ fn by_id<T: PartialEq, K: PartialEq>(
 }
 
 pub struct Snapshot {
+    pub selected_track: Option<usize>,
     pub project: Project,
     pub parameters: PluginParameters,
 }
@@ -105,7 +106,7 @@ impl Default for Gesture {
 impl App {
     pub(super) fn snapshot(&mut self, previous: Option<InstanceId>) -> Snapshot {
         let parameters = self.session.capture_plugins(&mut self.project, previous);
-        Snapshot { project: self.project.clone(), parameters }
+        Snapshot { project: self.project.clone(), parameters, selected_track: self.playlist.selected_track }
     }
 
     fn push_checkpoint(&mut self, snapshot: Snapshot) {

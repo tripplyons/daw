@@ -509,6 +509,39 @@ fn mixer_routes_insert_outputs_without_loops() {
 }
 
 #[test]
+fn moving_a_track_keeps_its_clips_and_mute_and_undoes_in_one_step() {
+    let mut app = app();
+    app.project.playlist.tracks[1].mute = true;
+    let source = ClipSource::Pattern(app.selected_pattern);
+    for (i, track) in [0, 1, 2, 3, 4, 1].into_iter().enumerate() {
+        app.project.add_clip(track, i as u64 * 960, source);
+    }
+    let before = app.project.playlist.clone();
+    let _ = app.update(list::Message::SelectTrack(1).into());
+    for to in [1, before.tracks.len()] {
+        let _ = app.update(list::Message::MoveTrack { from: 1, to }.into());
+    }
+    assert!(app.undo.is_empty());
+    let _ = app.update(list::Message::MoveTrack { from: 1, to: 3 }.into());
+    let mut expected = before.clone();
+    expected.tracks[1..=3].rotate_left(1);
+    for (clip, track) in expected.clips.iter_mut().zip([0, 3, 1, 2, 4, 3]) {
+        clip.track = track;
+    }
+    assert_eq!(app.project.playlist, expected);
+    assert_eq!(app.playlist.selected_track, Some(3));
+    assert_eq!(app.undo.len(), 1);
+    let _ = app.update(Message::Action(Action::Undo));
+    assert_eq!(app.project.playlist, before);
+    assert_eq!(app.playlist.selected_track, Some(1));
+    let _ = app.update(Message::Action(Action::Redo));
+    assert_eq!(app.project.playlist, expected);
+    assert_eq!(app.playlist.selected_track, Some(3));
+    let _ = app.update(list::Message::MoveTrack { from: 3, to: 1 }.into());
+    assert_eq!(app.project.playlist, before);
+}
+
+#[test]
 fn alt_scroll_zooms_key_and_track_height_around_the_cursor() {
     let mut app = app();
     let (top, height) = (app.piano_roll.top_key, app.piano_roll.key_height);

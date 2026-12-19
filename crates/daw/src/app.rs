@@ -414,6 +414,10 @@ impl App {
 
     fn restore(&mut self, snapshot: history::Snapshot) {
         let mut project = snapshot.project;
+        // Track selection is by row, not by ID. Follow the track on undo/redo.
+        if self.project.playlist.tracks != project.playlist.tracks {
+            self.playlist.selected_track = snapshot.selected_track;
+        }
         project.workspaces = self.project.workspaces.clone();
         self.project = project;
         self.dirty = true;
