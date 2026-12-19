@@ -243,11 +243,15 @@ mod macos {
         let ns_app = NSApplication::sharedApplication(mtm);
         let Some(bar) = ns_app.mainMenu() else { return };
         let menus = menus(app);
-        let signature: String = menus
+        let mut signature: String = menus
             .iter()
             .flat_map(|m| std::iter::once(m.title.to_string()).chain(m.items.iter().map(|i| format!("{}={:?}", i.title, i.chord.map(|c| c.to_string())))))
             .collect::<Vec<_>>()
             .join("\n");
+        // Hide is in Rune's app menu, outside our own menus. Cmd+H can be
+        // a secondary binding, so it need not appear in the displayed chords.
+        let cmd_h_free = !app_uses(app, "cmd+h");
+        if cmd_h_free { signature.push_str("\nhide=cmd+h"); }
         let current = INSTALLED.with(|i| i.borrow().as_ref().is_some_and(|i| std::ptr::eq(i.bar, &*bar) && i.signature == signature));
         if current {
             return;
@@ -260,6 +264,12 @@ mod macos {
                     menu.removeItem(top);
                 }
             }
+        }
+        if let Some(menu) = bar.itemAtIndex(0).and_then(|item| item.submenu())
+            && let Some(hide) = (0..menu.numberOfItems()).filter_map(|i| menu.itemAtIndex(i))
+                .find(|item| item.action() == Some(sel!(hide:)))
+        {
+            hide.setKeyEquivalent(&NSString::from_str(if cmd_h_free { "h" } else { "" }));
         }
         let cmd_m_free = !app_uses(app, "cmd+m");
         let mut actions = Vec::new();

@@ -61,18 +61,18 @@ const fn bind(id: &'static str, label: &'static str, group: &'static str, action
 use Direction::{Down, Left, Right, Up};
 
 pub const BINDINGS: &[Binding] = &[
-    bind("focus-left", "focus left", "tiling", Action::Focus(Left), &["cmd+left"]),
-    bind("focus-down", "focus down", "tiling", Action::Focus(Down), &["cmd+down"]),
-    bind("focus-up", "focus up", "tiling", Action::Focus(Up), &["cmd+up"]),
-    bind("focus-right", "focus right", "tiling", Action::Focus(Right), &["cmd+right"]),
-    bind("swap-left", "move tile left", "tiling", Action::Swap(Left), &["cmd+shift+left"]),
-    bind("swap-down", "move tile down", "tiling", Action::Swap(Down), &["cmd+shift+down"]),
-    bind("swap-up", "move tile up", "tiling", Action::Swap(Up), &["cmd+shift+up"]),
-    bind("swap-right", "move tile right", "tiling", Action::Swap(Right), &["cmd+shift+right"]),
-    bind("resize-left", "resize left", "tiling", Action::Resize(Left), &["cmd+shift+h"]),
-    bind("resize-down", "resize down", "tiling", Action::Resize(Down), &["cmd+shift+j"]),
-    bind("resize-up", "resize up", "tiling", Action::Resize(Up), &["cmd+shift+k"]),
-    bind("resize-right", "resize right", "tiling", Action::Resize(Right), &["cmd+shift+l"]),
+    bind("focus-left", "focus left", "tiling", Action::Focus(Left), &["cmd+left", "cmd+h"]),
+    bind("focus-down", "focus down", "tiling", Action::Focus(Down), &["cmd+down", "cmd+j"]),
+    bind("focus-up", "focus up", "tiling", Action::Focus(Up), &["cmd+up", "cmd+k"]),
+    bind("focus-right", "focus right", "tiling", Action::Focus(Right), &["cmd+right", "cmd+l"]),
+    bind("swap-left", "move tile left", "tiling", Action::Swap(Left), &["cmd+shift+left", "cmd+shift+h"]),
+    bind("swap-down", "move tile down", "tiling", Action::Swap(Down), &["cmd+shift+down", "cmd+shift+j"]),
+    bind("swap-up", "move tile up", "tiling", Action::Swap(Up), &["cmd+shift+up", "cmd+shift+k"]),
+    bind("swap-right", "move tile right", "tiling", Action::Swap(Right), &["cmd+shift+right", "cmd+shift+l"]),
+    bind("resize-left", "resize left", "tiling", Action::Resize(Left), &[]),
+    bind("resize-down", "resize down", "tiling", Action::Resize(Down), &[]),
+    bind("resize-up", "resize up", "tiling", Action::Resize(Up), &[]),
+    bind("resize-right", "resize right", "tiling", Action::Resize(Right), &[]),
     bind("split", "split tile", "tiling", Action::Split, &["cmd+enter"]),
     bind("split-stacked", "next split stacked", "tiling", Action::SplitAxis(Axis::Vertical), &["cmd+shift+b"]),
     bind("split-side", "next split side by side", "tiling", Action::SplitAxis(Axis::Horizontal), &["cmd+b"]),
@@ -110,7 +110,7 @@ pub const BINDINGS: &[Binding] = &[
     bind("export", "export wav", "file", Action::Export, &["cmd+e"]),
     bind("import-audio", "import audio", "file", Action::ImportAudio, &["cmd+i"]),
     bind("settings", "settings", "file", Action::Settings, &["cmd+comma"]),
-    bind("palette", "command palette", "edit", Action::Palette, &["cmd+k"]),
+    bind("palette", "command palette", "edit", Action::Palette, &["cmd+shift+p"]),
 ];
 
 const KEY_NAMES: &[(Code, &str)] = &[
@@ -299,14 +299,14 @@ impl Keymap {
                 warnings.push(format!("unknown action \"{id}\""));
                 continue;
             };
-            let mut parsed = Vec::new();
+            // Saved shortcuts take priority over newly introduced defaults.
+            keymap.chords.insert(binding.id, Vec::new());
             for text in chords {
                 match Chord::parse(text) {
-                    Some(chord) => parsed.push(chord),
+                    Some(chord) => { keymap.assign(binding.id, chord); }
                     None => warnings.push(format!("unreadable key \"{text}\" for {id}")),
                 }
             }
-            keymap.chords.insert(binding.id, parsed);
         }
         (keymap, warnings)
     }
@@ -407,7 +407,7 @@ mod tests {
         let mut keymap = Keymap::default();
         let chord = default_chord("cmd+left").unwrap();
         assert_eq!(keymap.assign("zoom", chord), Some("focus-left"));
-        assert!(keymap.chords("focus-left").is_empty());
+        assert_eq!(keymap.chords("focus-left"), &[default_chord("cmd+h").unwrap()]);
         assert!(!keymap.is_default("zoom"));
         let (loaded, warnings) = Keymap::from_config(&keymap.to_config());
         assert!(warnings.is_empty());
@@ -433,12 +433,7 @@ mod tests {
             }
         }
         for (id, text) in [
-            ("focus-left", "cmd+left"), ("focus-down", "cmd+down"),
-            ("focus-up", "cmd+up"), ("focus-right", "cmd+right"),
-            ("swap-left", "cmd+shift+left"), ("swap-down", "cmd+shift+down"),
-            ("swap-up", "cmd+shift+up"), ("swap-right", "cmd+shift+right"),
-            ("resize-left", "cmd+shift+h"), ("resize-down", "cmd+shift+j"),
-            ("resize-up", "cmd+shift+k"), ("resize-right", "cmd+shift+l"),
+            ("palette", "cmd+shift+p"),
             ("split", "cmd+enter"), ("split-stacked", "cmd+shift+b"),
             ("split-side", "cmd+b"), ("close", "cmd+w"),
             ("cycle-panel", "cmd+p"), ("panel-tools", "cmd+t"), ("zoom", "cmd+f"),
@@ -453,7 +448,7 @@ mod tests {
                 &[default_chord(&format!("cmd+{i}")).unwrap()]);
         }
         // These chords belong to panel editing or the OS, not global actions.
-        for text in ["cmd+a", "cmd+c", "cmd+v", "cmd+h", "cmd+q", "cmd+space", "cmd+shift+c"] {
+        for text in ["cmd+a", "cmd+c", "cmd+v", "cmd+q", "cmd+space", "cmd+shift+c"] {
             assert!(!seen.contains(&default_chord(text).unwrap()), "{text}");
         }
     }

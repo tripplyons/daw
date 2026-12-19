@@ -575,6 +575,26 @@ fn playlist_place_move_duplicate_and_loop() {
 }
 
 #[test]
+fn hjkl_and_arrows_dispatch_the_same_tiling_actions() {
+    use daw_model::layout::Direction::*;
+    let keymap = crate::keys::Keymap::default();
+    for (letter, arrow, direction) in [
+        (Code::KeyH, Code::ArrowLeft, Left), (Code::KeyJ, Code::ArrowDown, Down),
+        (Code::KeyK, Code::ArrowUp, Up), (Code::KeyL, Code::ArrowRight, Right),
+    ] {
+        for code in [letter, arrow] {
+            let action = |mods| {
+                let Message::Key(event, _) = press(code, Key::Unidentified, mods) else { unreachable!() };
+                keymap.action(&event, false)
+            };
+            assert_eq!(action(Modifiers::COMMAND), Some(Action::Focus(direction)));
+            assert_eq!(action(Modifiers::COMMAND | Modifiers::SHIFT), Some(Action::Swap(direction)));
+            assert_eq!(action(Modifiers::empty()), None);
+        }
+    }
+}
+
+#[test]
 fn tiling_actions_through_keys() {
     let mut app = app();
     let tiles = app.layout().leaves().len();
@@ -706,7 +726,7 @@ fn settings_capture_rebinds_and_saves() {
     let config: crate::config::Config = serde_json::from_str(&saved).unwrap();
     let primary = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
     assert_eq!(config.keys["zoom"], vec![format!("{primary}+f"), format!("{primary}+left")]);
-    assert!(config.keys["focus-left"].is_empty());
+    assert_eq!(config.keys["focus-left"], vec![format!("{primary}+h")]);
 
     // Escape cancels a capture without binding anything.
     let _ = app.update(crate::panels::settings::Message::Capture("undo").into());

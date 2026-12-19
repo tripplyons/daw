@@ -36,9 +36,9 @@ Messages such as "saved" or "undo: changed pattern chords" appear for a few seco
 
 On macOS, the menu bar has File, Edit, View, Transport, and Window menus that list every command with its shortcut.
 
-In the playlist, choose a pattern, automation clip, or audio clip under **Place clip**. Hover an empty track to preview placement and click to place it. Click the body of an existing clip to use its source, or double-click to open it. Selecting a pattern also updates the transport and piano roll.
+Use the dropdown in the playlist header to choose a pattern, automation clip, or audio clip. Hover an empty track to preview placement and click to place it. Click the body of an existing clip to use its source, or double-click to open it. Selecting a pattern also updates the transport and piano roll.
 
-Use the instrument dropdown in the piano roll header to switch between existing instruments. Add synths or load samples in the channel rack. The menu shows how many notes each instrument has in this pattern. Click to place a note at the displayed **Length**, or drag right to draw a different length and reuse it for the next note. **Snap** controls spacing independently of note length. Hold Alt to bypass snapping. In the playlist, use **All** when more clip sources are available.
+Use the instrument dropdown in the piano roll header to switch between existing instruments. Add synths or load samples in the channel rack. The menu shows how many notes each instrument has in this pattern. Click to place a note at the displayed **Length**, or drag right to draw a different length and reuse it for the next note. **Snap** controls spacing independently of note length. Hold Alt to bypass snapping.
 
 In the piano roll, hover the keyboard to see each key's name. Press a key to hear it for as long as you hold the button, and to select every note at that pitch. Drag along the keys to hear each one in turn and select the notes in that range. A note you place or grab also sounds until you let go. Hold Cmd or Shift to add to the selection. Notes from the pattern's other channels show as dim ghost notes. Hover one to see its channel, and click it to edit that channel. Shift-click it to layer a note on the current instrument instead. The "Ghost notes" button hides them. When the roll is at least 220 points tall, a velocity lane runs along its bottom. Drag across the lane to set the velocity of the notes at each point. One undo reverts the whole drag.
 
@@ -175,14 +175,13 @@ The symlink keeps the skill in step with the repository; copy the folder instead
 
 ## Default keys
 
-Cmd is the primary shortcut modifier on macOS. On Windows and Linux, Ctrl replaces Cmd everywhere in this README. Keys match by physical position, so they work on any keyboard layout. Saved custom bindings are unchanged; reset bindings in settings to use the new defaults.
+Cmd is the primary shortcut modifier on macOS. On Windows and Linux, Ctrl replaces Cmd everywhere in this README. Keys match by physical position, so they work on any keyboard layout. Saved custom bindings are unchanged. Resize tiles by dragging a divider or using the resize actions in the command palette. On macOS, use the app menu to hide DAW while Cmd+H is bound to focus left.
 
 | Keys | Action |
 | --- | --- |
-| Cmd+K | Command palette: search every action and panel, use the arrow keys to pick one, then press Enter |
-| Cmd+arrows | Move focus between tiles |
-| Cmd+Shift+arrows | Move the focused tile |
-| Cmd+Shift+H/J/K/L | Resize the focused tile |
+| Cmd+Shift+P | Command palette: search every action and panel, use the arrow keys to pick one, then press Enter |
+| Cmd+arrows or Cmd+H/J/K/L | Focus the tile to the left, below, above, or right |
+| Cmd+Shift+arrows or Cmd+Shift+H/J/K/L | Move the focused tile |
 | Cmd+Enter | Split the focused tile |
 | Cmd+Shift+B / Cmd+B | Next split stacked / side by side |
 | Cmd+P | Change the focused tile's panel |

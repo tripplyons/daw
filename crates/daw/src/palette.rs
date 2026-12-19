@@ -1,5 +1,5 @@
 //! A searchable list of every bound action and every panel, opened with
-//! Cmd+K, so commands are easy to find without knowing where they live.
+//! Cmd+Shift+P, so commands are easy to find without knowing where they live.
 
 use daw_model::layout::Panel;
 use rune::{Cursor, El, col, icon, row, text};

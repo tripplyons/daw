@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// Zero for files written before the H/J/K/L tiling shortcuts.
+    #[serde(default)]
+    keymap_version: u8,
     /// Key chords per action id, e.g. `"focus-left": ["cmd+left"]`.
     pub keys: BTreeMap<String, Vec<String>>,
     pub autosave_minutes: u64,
@@ -17,7 +20,27 @@ pub struct Config {
 }
 
 impl Default for Config {
-    fn default() -> Self { Self { keys: BTreeMap::new(), autosave_minutes: 2, midi_input: None, ui_scale: 100 } }
+    fn default() -> Self { Self { keymap_version: 1, keys: BTreeMap::new(), autosave_minutes: 2, midi_input: None, ui_scale: 100 } }
+}
+
+impl Config {
+    // Settings used to save every default alongside the user's changes. Let
+    // only exact old defaults inherit the new bindings, once per saved file.
+    fn upgrade_tiling_keys(&mut self) {
+        let primary = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
+        let mut inherit = |id: &str, key: &str| {
+            if self.keys.get(id).is_some_and(|keys| keys.as_slice() == [format!("{primary}+{key}")]) {
+                self.keys.remove(id);
+            }
+        };
+        for (direction, letter) in [("left", "h"), ("down", "j"), ("up", "k"), ("right", "l")] {
+            inherit(&format!("focus-{direction}"), direction);
+            inherit(&format!("swap-{direction}"), &format!("shift+{direction}"));
+            inherit(&format!("resize-{direction}"), &format!("shift+{letter}"));
+        }
+        inherit("palette", "k");
+        self.keymap_version = 1;
+    }
 }
 
 pub fn path() -> PathBuf {
@@ -39,7 +62,10 @@ pub fn load(path: &Path) -> (Config, Option<String>) {
     };
     match serde_json::from_str(&text) {
         Ok(config) => {
-            let config: Config = config;
+            let mut config: Config = config;
+            if config.keymap_version == 0 {
+                config.upgrade_tiling_keys();
+            }
             if !UI_SCALES.contains(&config.ui_scale) {
                 return (Config { ui_scale: 100, ..config }, Some("UI scale must be 75, 100, 125, 150, or 200 percent".into()));
             }
@@ -80,6 +106,36 @@ mod tests {
         assert_eq!(config.ui_scale, 100);
         assert_eq!(config.autosave_minutes, 5);
         assert!(error.unwrap().contains("UI scale"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn old_tiling_defaults_upgrade_once_and_custom_keys_win() {
+        use crate::keys::{Chord, Keymap};
+        let dir = std::env::temp_dir().join(format!("daw-tiling-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let primary = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
+        let old = r#"{"keys":{"focus-left":["cmd+left"],"swap-left":["cmd+shift+left"],
+            "resize-left":["cmd+shift+h"],"palette":["cmd+k"],"zoom":["cmd+j"],
+            "focus-up":[],"swap-right":["alt+l"]}}"#;
+        std::fs::write(&path, old.replace("cmd", primary)).unwrap();
+        let (mut config, error) = load(&path);
+        assert!(error.is_none());
+        let (mut keymap, warnings) = Keymap::from_config(&config.keys);
+        assert!(warnings.is_empty());
+        for id in ["focus-left", "swap-left", "resize-left", "palette"] {
+            assert!(keymap.is_default(id), "{id}");
+        }
+        let chord = |key| Chord::parse(&format!("{primary}+{key}")).unwrap();
+        assert_eq!(keymap.chords("focus-down"), &[chord("down")]);
+        assert_eq!(keymap.chords("zoom"), &[chord("j")]);
+        assert!(keymap.chords("focus-up").is_empty());
+        assert_eq!(keymap.chords("swap-right"), &[Chord::parse("alt+l").unwrap()]);
+        keymap.remove("focus-left", chord("h"));
+        config.keys = keymap.to_config();
+        save(&path, &config).unwrap();
+        assert_eq!(load(&path), (config, None));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -130,7 +130,7 @@ impl App {
             Panel::Browser => browser::view(self),
             Panel::ChannelRack => channel_rack::view(self),
             Panel::PianoRoll => piano_roll::view(self, focused),
-            Panel::Playlist => playlist::view(self, rect.width),
+            Panel::Playlist => playlist::view(self),
             Panel::Mixer => mixer::view(self),
             Panel::Automation => automation::view(self, focused),
             Panel::Parameters => parameters::view(self),
@@ -181,22 +181,27 @@ impl App {
         match panel {
             Panel::Browser if width >= 70.0 => tools.push(panels::ghost("Rescan", Message::Rescan)),
             Panel::Playlist => {
-                if width >= 40.0 { tools.push(panels::help(Btn::new("Fit").ghost().icon(&icons::EXPAND).build(playlist::Message::FitSong), "Zoom to show the whole song")); }
-                if width >= 180.0 { tools.push(panels::labeled("Snap", panels::pick_sized("playlist-grid", daw_model::time::Grid::CHOICES.to_vec(), Some(self.project.grid), "Snap", 70.0, |g| playlist::Message::Grid(g).into()))); }
-                if width >= 270.0 { tools.push(Btn::new("Audio").icon(&icons::PLUS).ghost().help(panels::action_hint(self, Action::ImportAudio)).build(Message::Action(Action::ImportAudio))); }
-                if width >= 350.0 { tools.push(Btn::new("Track").icon(&icons::PLUS).ghost().help("Add a playlist track").build(playlist::Message::AddTrack)); }
-                if width >= 440.0 { tools.push(panels::help(Btn::new("Stretch").ghost().on(self.playlist.stretch_mode).build(playlist::Message::StretchMode), "Stretch audio by dragging a clip edge; off trims the clip")); }
+                if width >= 90.0 {
+                    let picker = playlist::source_picker(self, "playlist-source", width.min(128.0));
+                    tools.push(if width >= 620.0 { panels::labeled("Clip", picker) } else { picker });
+                }
+                let remaining = width - if width >= 620.0 { 168.0 } else { 132.0 };
+                if remaining >= 60.0 { tools.push(panels::help(Btn::new("Fit").ghost().icon(&icons::EXPAND).build(playlist::Message::FitSong), "Zoom to show the whole song")); }
+                if remaining >= 180.0 { tools.push(panels::labeled("Snap", panels::pick_sized("playlist-grid", daw_model::time::Grid::CHOICES.to_vec(), Some(self.project.grid), "Snap", 70.0, |g| playlist::Message::Grid(g).into()))); }
+                if remaining >= 270.0 { tools.push(Btn::new("Audio").icon(&icons::PLUS).ghost().help(panels::action_hint(self, Action::ImportAudio)).build(Message::Action(Action::ImportAudio))); }
+                if remaining >= 350.0 { tools.push(Btn::new("Track").icon(&icons::PLUS).ghost().help("Add a playlist track").build(playlist::Message::AddTrack)); }
+                if remaining >= 440.0 { tools.push(panels::help(Btn::new("Stretch").ghost().on(self.playlist.stretch_mode).build(playlist::Message::StretchMode), "Stretch audio by dragging a clip edge; off trims the clip")); }
             }
             Panel::ChannelRack => {
                 if width >= 80.0 { tools.push(Btn::new("Synth").icon(&icons::PLUS).ghost().help("Add a built-in synth channel").build(channel_rack::Message::AddSynth)); }
                 if width >= 170.0 { tools.push(Btn::new("Sample").icon(&icons::PLUS).ghost().help("Load a WAV file into a sampler channel").build(channel_rack::Message::AddSampler)); }
             }
             Panel::PianoRoll => {
+                if width >= 276.0 { tools.push(panels::labeled("Pattern", self.pattern_picker("roll-pattern", 104.0))); }
                 if width >= 90.0 {
                     let picker = piano_roll::instrument_picker(self, "roll-instrument", width.min(116.0));
                     tools.push(if width >= 568.0 { panels::labeled("Instrument", picker) } else { picker });
                 }
-                if width >= 276.0 { tools.push(panels::labeled("Pattern", self.pattern_picker("roll-pattern", 104.0))); }
                 if width >= 388.0 {
                     tools.push(panels::labeled("Snap", panels::pick_sized("piano-snap", daw_model::time::Grid::CHOICES.to_vec(), Some(self.project.grid), "Snap", 70.0, |g| piano_roll::Message::Grid(g).into())));
                 }
