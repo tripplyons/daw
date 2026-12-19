@@ -490,7 +490,6 @@ pub fn instrument_picker(app: &App, key: &str, width: f32) -> El {
         let count = pattern.map_or(0, |p| p.notes(id).len());
         let mut choice = Choice::new(channel.name.clone(), Message::Channel(id), Some(id) == app.selected_channel);
         choice.detail = Some(if count == 1 { "1 note".into() } else { format!("{count} notes") });
-        choice.tint = Some(crate::theme::rgb(app.project.channel_color(id)));
         choice
     }).collect();
     widgets::select_with(key, current, "Instrument", choices, width, Some("Choose the instrument to edit in this pattern".into()))
