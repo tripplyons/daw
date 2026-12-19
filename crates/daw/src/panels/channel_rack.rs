@@ -44,7 +44,10 @@ impl From<Message> for AppMessage {
 }
 
 pub fn select(app: &mut App, id: ChannelId) {
-    app.selected_channel = Some(id);
+    if app.selected_channel != Some(id) {
+        app.selected_channel = Some(id);
+        super::piano_roll::target_changed(app);
+    }
     if let Some(channel) = app.project.channel(id) {
         app.selected_insert = channel.insert;
         app.param_instance = match channel.source {
@@ -63,9 +66,12 @@ pub fn delete_selected(app: &mut App) -> bool {
     let index = app.project.channels.iter().position(|c| c.id == id).unwrap_or(0);
     app.project.remove_channel(id);
     let next = app.project.channels.get(index).or(app.project.channels.last()).map(|c| c.id);
-    app.selected_channel = None;
+    if app.playlist.brush == Some(daw_model::ClipSource::Audio(id)) { app.playlist.brush = None; }
     if let Some(next) = next {
         select(app, next);
+    } else {
+        app.selected_channel = None;
+        super::piano_roll::target_changed(app);
     }
     app.set_status(format!("deleted {name}"));
     app.edited();

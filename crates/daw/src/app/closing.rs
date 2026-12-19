@@ -94,6 +94,7 @@ impl App {
         self.song_start = 0.0;
         self.pattern_start = 0.0;
         self.selected_pattern = self.project.patterns[0].id;
+        self.playlist.brush = None;
         self.mode = PlayMode::Song;
         self.validate_selection();
         self.refresh();

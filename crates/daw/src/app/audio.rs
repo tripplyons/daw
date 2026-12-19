@@ -159,7 +159,7 @@ impl App {
         let channel = self.project.add_channel(&name, Source::Audio { path: path.to_string_lossy().into_owned() });
         let track = self.project.free_track(start, start + length.max(1));
         self.project.add_audio_clip(track, start, channel, length);
-        self.selected_channel = Some(channel);
+        crate::panels::channel_rack::select(self, channel);
         self.playlist.brush = Some(daw_model::ClipSource::Audio(channel));
         channel
     }

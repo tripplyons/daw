@@ -280,6 +280,17 @@ pub fn position_text(tick: f64, signature: TimeSignature) -> String {
     format!("{}.{}.{sub:02}", (beats / per_bar).floor() as u64 + 1, (beats % per_bar).floor() as u64 + 1)
 }
 
+/// Hover and press must agree, including while Alt bypasses the grid.
+pub fn placement_tick(tick: f64, grid: Grid, signature: TimeSignature, modifiers: Modifiers) -> Ticks {
+    if snap_bypass(modifiers) { tick.max(0.0) as Ticks } else { marker_tick(tick, grid, signature) }
+}
+
+/// A translucent outline, distinct from both real items and selected ones.
+pub fn preview(frame: &mut Frame, at: Point, size: Size, tint: Color) {
+    frame.fill_rectangle(at, size, Color { a: 0.24, ..tint });
+    frame.stroke_rectangle(at, size, Stroke::default().with_color(tint).with_width(1.0));
+}
+
 /// Snap a tick delta to the grid step so dragged items keep their offset
 /// from the grid.
 pub fn snap_delta(delta: f64, grid: Grid, signature: TimeSignature, bypass: bool) -> i64 {

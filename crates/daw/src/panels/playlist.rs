@@ -25,6 +25,8 @@ use crate::theme::C;
 use crate::ui::{canvas, icons, widgets::{self, Btn, Choice, Slider}};
 
 mod arrangement;
+mod sources;
+use sources::SourceTab;
 use arrangement::Arrangement;
 
 const MIN_TRACK_HEIGHT: f32 = 16.0;
@@ -138,7 +140,7 @@ pub enum Message {
     SelectTrack(usize),
     AddTrack,
     DeleteTrack,
-    Brush(BrushChoice),
+    Brush(ClipSource),
     Grid(Grid),
 }
 
@@ -148,15 +150,15 @@ impl From<Message> for AppMessage {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct BrushChoice {
-    source: ClipSource,
-    name: String,
+fn brush(app: &App) -> ClipSource {
+    app.playlist.brush.unwrap_or(ClipSource::Pattern(app.selected_pattern))
 }
 
-impl std::fmt::Display for BrushChoice {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.name)
+fn select_source(app: &mut App, source: ClipSource) {
+    if let ClipSource::Pattern(id) = source {
+        app.select_pattern(id);
+    } else {
+        app.playlist.brush = Some(source);
     }
 }
 
@@ -213,8 +215,7 @@ pub fn update(app: &mut App, message: Message) {
             app.checkpoint();
             for id in selected {
                 if let Some(source) = app.project.make_unique(id) {
-                    app.playlist.brush = Some(source);
-                    if let ClipSource::Pattern(id) = source { app.selected_pattern = id; }
+                    select_source(app, source);
                 }
             }
             app.edited();
@@ -342,7 +343,7 @@ pub fn update(app: &mut App, message: Message) {
             app.playlist.top_track = top.clamp(0, app.project.playlist.tracks.len().saturating_sub(1) as i32) as usize;
         }
         Message::Add { start, track } => {
-            let brush = app.playlist.brush.unwrap_or(ClipSource::Pattern(app.selected_pattern));
+            let brush = brush(app);
             app.checkpoint();
             grow_tracks(app, track + 1);
             let id = match brush {
@@ -361,8 +362,10 @@ pub fn update(app: &mut App, message: Message) {
         }
         Message::Begin { id, edge, pick } => {
             timeline::pick(&mut app.playlist.selected, id, pick);
-            if let Some(clip) = app.project.playlist.clips.iter().find(|c| c.id == id) {
-                app.playlist.brush = Some(clip.source);
+            if pick == Pick::Replace && edge.is_none()
+                && let Some(clip) = app.project.playlist.clips.iter().find(|c| c.id == id)
+            {
+                select_source(app, clip.source);
             }
             app.playlist.resizing = edge;
             begin_drag(app);
@@ -462,15 +465,10 @@ pub fn update(app: &mut App, message: Message) {
         }
         Message::Open(id) => {
             let Some(clip) = app.project.playlist.clips.iter().find(|c| c.id == id) else { return };
-            match clip.source {
-                ClipSource::Pattern(pattern) => {
-                    app.selected_pattern = pattern;
-                    if let PlayMode::Pattern(_) = app.mode {
-                        app.mode = PlayMode::Pattern(pattern);
-                        app.refresh();
-                    }
-                    app.show_panel(daw_model::layout::Panel::PianoRoll);
-                }
+            let source = clip.source;
+            select_source(app, source);
+            match source {
+                ClipSource::Pattern(_) => app.show_panel(daw_model::layout::Panel::PianoRoll),
                 ClipSource::Automation(automation) => app.open_automation(automation),
                 ClipSource::Audio(channel) => {
                     super::channel_rack::select(app, channel);
@@ -552,7 +550,7 @@ pub fn update(app: &mut App, message: Message) {
             app.playlist.selected.clear();
             delete_selected(app);
         }
-        Message::Brush(choice) => app.playlist.brush = Some(choice.source),
+        Message::Brush(source) => select_source(app, source),
         Message::Grid(grid) => app.project.grid = grid,
     }
 }
@@ -621,40 +619,23 @@ fn paste(app: &mut App, source: Vec<Clip>, offset: i64) {
     app.edited();
 }
 
-/// Every pattern, automation clip, and audio file a click can place, with
-/// the current brush.
-fn brush_choices(app: &App) -> (Vec<BrushChoice>, Option<BrushChoice>) {
-    let mut choices: Vec<BrushChoice> = app
-        .project
-        .patterns
-        .iter()
-        .map(|p| BrushChoice { source: ClipSource::Pattern(p.id), name: p.name.clone() })
-        .collect();
-    choices.extend(
-        app.project.automation.iter().map(|a| BrushChoice { source: ClipSource::Automation(a.id), name: a.name.clone() }),
-    );
-    choices.extend(app.project.channels.iter().filter(|c| matches!(c.source, Source::Audio { .. })).map(|c| BrushChoice {
-        source: ClipSource::Audio(c.id),
-        name: c.name.clone(),
-    }));
-    let brush = app.playlist.brush.unwrap_or(ClipSource::Pattern(app.selected_pattern));
-    let current = choices.iter().find(|c| c.source == brush).cloned();
-    (choices, current)
-}
-
-/// The brush picker for the tile header, so what a click places is in sight.
-pub fn brush_picker(app: &App, width: f32) -> El {
-    super::help(super::labeled("Brush", brush_select(app, width)), "What a click on an empty part of a track places")
-}
-
-fn brush_select(app: &App, width: f32) -> El {
-    let (choices, current) = brush_choices(app);
-    let name = current.as_ref().map(|c| c.name.clone());
-    let choices = choices.into_iter().map(|c| {
-        let chosen = current.as_ref() == Some(&c);
-        Choice::new(c.name.clone(), Message::Brush(c), chosen)
-    }).collect();
-    widgets::select("playlist-brush", name, "Brush", choices, width)
+fn clip_sources(app: &App) -> Vec<SourceTab> {
+    let current = brush(app);
+    let patterns = app.project.patterns.iter().map(|p| (ClipSource::Pattern(p.id), &p.name));
+    let automation = app.project.automation.iter().map(|a| (ClipSource::Automation(a.id), &a.name));
+    let audio = app.project.channels.iter().filter(|c| matches!(c.source, Source::Audio { .. }))
+        .map(|c| (ClipSource::Audio(c.id), &c.name));
+    patterns.chain(automation).chain(audio).map(|(source, name)| {
+        let (kind, icon) = match source {
+            ClipSource::Pattern(_) => ("Pattern", &icons::PATTERN),
+            ClipSource::Automation(_) => ("Automation", &icons::AUTOMATION),
+            ClipSource::Audio(_) => ("Audio", &icons::AUDIO),
+        };
+        let tint = app.project.clip_color(source).map(crate::theme::rgb).unwrap_or(C.text_dim);
+        let mut choice = Choice::new(name.clone(), Message::Brush(source), source == current);
+        choice.detail = Some(kind.into());
+        SourceTab { choice, tint, icon }
+    }).collect()
 }
 
 pub fn toolbar(app: &App) -> El {
@@ -669,7 +650,8 @@ pub fn toolbar(app: &App) -> El {
         items.push(tool("Delete track", Message::DeleteTrack.into()));
     }
     items.push(super::action(app, "Import audio", Action::ImportAudio, None));
-    items.push(super::labeled("Brush", brush_select(app, 140.0)));
+    let choices = clip_sources(app).into_iter().map(|t| t.choice).collect();
+    items.push(super::labeled("Place clip", widgets::select("playlist-brush", Some(source_name(app, brush(app))), "Clip", choices, 140.0)));
     items.push(super::labeled("Snap", pick_sized("playlist-snap", Grid::CHOICES.to_vec(), Some(app.project.grid), "Snap", 0.0, |g| Message::Grid(g).into())));
     super::bar(items)
 }
@@ -708,20 +690,27 @@ fn audio_controls(app: &App, clip: &Clip) -> El {
         .child(super::scroll(controls, false, true).h(76.0))
 }
 
-pub fn view(app: &App, _focused: bool) -> El {
+pub fn view(app: &App, width: f32) -> El {
+    let add = Btn::new("Pattern").ghost().icon(&icons::PLUS).help("Create and select an empty pattern").build(AppMessage::NewPattern);
+    let strip = sources::strip(width, clip_sources(app), add);
+    col().w_full().h_full().child(strip).child(col().w_full().grow(1.0).min_h(0.0).child(editor(app)))
+}
+
+fn editor(app: &App) -> El {
     let canvas = canvas::view(app, "playlist", |app| Box::new(Arrangement { app, tempo: app.project.tempo_map() }));
-    if app.project.playlist.clips.is_empty() {
-        let brush = app.playlist.brush.unwrap_or(ClipSource::Pattern(app.selected_pattern));
+    let mut editor = col().w_full().h_full().child(col().w_full().grow(1.0).min_h(0.0).child(canvas));
+    if app.project.playlist.clips.is_empty() && !matches!(app.ui.pointer, Some(("playlist", _))) {
+        let brush = brush(app);
         let lines = vec![
             format!("Click a track to place {}.", source_name(app, brush)),
             "Drop WAV files on the window to import audio.".to_string(),
         ];
         let hint = super::empty_state("Empty song", &lines, Vec::new());
-        return rune::el().w_full().h_full().child(canvas).child(hint.absolute(0.0, 0.0).w_full().h_full().inert());
+        return editor.child(hint.absolute(0.0, 0.0).w_full().h_full().inert());
     }
     let selected = app.project.playlist.clips.iter().find(|c| app.playlist.selected.contains(&c.id) && matches!(c.source, ClipSource::Audio(_)));
-    let Some(clip) = selected else { return canvas };
-    col().w_full().h_full().child(col().w_full().grow(1.0).min_h(0.0).child(canvas)).child(audio_controls(app, clip))
+    if let Some(clip) = selected { editor = editor.child(audio_controls(app, clip)); }
+    editor
 }
 
 #[cfg(test)]

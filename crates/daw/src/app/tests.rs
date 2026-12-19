@@ -27,6 +27,34 @@ fn app() -> App {
 }
 
 #[test]
+fn switching_patterns_from_either_grid_updates_the_roll_transport_and_next_clip() {
+    let mut app = app();
+    let first = app.selected_pattern;
+    let second = app.project.add_pattern();
+    let channel = app.project.add_channel("Lead", daw_model::Source::Synth(Default::default()));
+    app.project.pattern_mut(second).unwrap().notes_mut(channel).push(daw_model::Note {
+        start: 0, key: 60, length: 240, velocity: 0.8,
+    });
+    app.mode = PlayMode::Pattern(first);
+    let _ = app.update(list::Message::Brush(ClipSource::Pattern(second)).into());
+    assert_eq!(app.selected_channel, Some(channel));
+    assert_eq!(app.selected_pattern, second);
+    assert_eq!(app.mode, PlayMode::Pattern(second));
+    assert!(app.undo.is_empty());
+    let _ = app.update(list::Message::Add { start: 0, track: 1 }.into());
+    let _ = app.update(list::Message::End.into());
+    let clip = &app.project.playlist.clips[0];
+    assert_eq!(clip.source, ClipSource::Pattern(second));
+    let id = clip.id;
+    let _ = app.update(Message::SelectPattern(first));
+    assert_eq!(app.playlist.brush, Some(ClipSource::Pattern(first)));
+    let _ = app.update(list::Message::Begin { id, edge: None, pick: timeline::Pick::Replace }.into());
+    assert_eq!(app.selected_pattern, second);
+    assert_eq!(app.mode, PlayMode::Pattern(second));
+    assert_eq!(app.undo.len(), 1);
+}
+
+#[test]
 fn clip_menu_selects_without_editing_and_duplicates_as_one_undo_step() {
     use crate::menu::{Item, Message as Menu};
     let mut app = app();

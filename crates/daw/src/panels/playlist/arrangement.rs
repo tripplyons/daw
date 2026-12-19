@@ -54,6 +54,21 @@ mod tests {
     }
 
     #[test]
+    fn slight_motion_after_placing_a_clip_does_not_advance_a_grid_step() {
+        let mut app = App::boot().0;
+        app.project.grid = daw_model::time::Grid::Division(16);
+        let mut state = CanvasState::default();
+        let p = Point::new(HEADER_WIDTH + app.playlist.time.x(210.0), RULER_HEIGHT + 10.0);
+        let down = send(&app, &mut state, Modifiers::empty(), mouse::Event::ButtonPressed(mouse::Button::Left), p);
+        let _ = app.update(down.unwrap());
+        let position = Point::new(p.x + 0.5, p.y);
+        let motion = send(&app, &mut state, Modifiers::empty(), mouse::Event::CursorMoved { position }, position);
+        let _ = app.update(motion.unwrap());
+        let _ = app.update(Message::End.into());
+        assert_eq!(app.project.playlist.clips[0].start, 0);
+    }
+
+    #[test]
     fn ruler_click_seeks_drag_loops_and_right_click_clears() {
         let mut app = App::boot().0;
         let (left, right) = (Point::new(HEADER_WIDTH + 40.0, 10.0), Point::new(HEADER_WIDTH + 200.0, 10.0));
@@ -140,6 +155,42 @@ impl Arrangement<'_> {
 
     fn marker_tick(&self, tick: f64) -> Ticks {
         timeline::marker_tick(tick, self.app.project.grid, self.app.project.signature)
+    }
+
+    fn placement(&self, tick: f64, modifiers: Modifiers) -> Ticks {
+        let project = &self.app.project;
+        timeline::placement_tick(tick, project.grid, project.signature, modifiers)
+    }
+
+    fn draw_placement(&self, frame: &mut Frame, p: Point) {
+        let app = self.app;
+        if p.x < HEADER_WIDTH || p.y < RULER_HEIGHT || timeline::box_select(app.ui.modifiers) || self.hit(p).is_some() {
+            return;
+        }
+        let source = super::brush(app);
+        let start = self.placement(self.tick_at(p.x), app.ui.modifiers);
+        let length = match source {
+            ClipSource::Pattern(id) => app.project.pattern(id).map(|p| p.length),
+            ClipSource::Automation(id) => app.project.automation_clip(id).map(|a| a.length),
+            // Never open a file on mouse movement. Wait for the waveform cache.
+            ClipSource::Audio(id) => app.project.channel(id).and_then(|channel| {
+                let Source::Audio { path } = &channel.source else { return None };
+                let (sample, _) = app.session.waveform(path)?;
+                let seconds = sample.left.len() as f64 / sample.sample_rate;
+                Some(super::audio_ticks(&self.tempo, start as f64, seconds))
+            }),
+        };
+        let Some(length) = length else { return };
+        let view = self.state().time;
+        let x = HEADER_WIDTH + view.x(start as f64);
+        let y = self.track_y(self.track_at(p.y) as usize) + 2.0;
+        let width = (view.x((start + length) as f64) - view.x(start as f64) - 1.0).max(2.0);
+        let height = self.state().track_height - 4.0;
+        let tint = app.project.clip_color(source).map(theme::rgb).unwrap_or(theme::TEXT_DIM);
+        timeline::preview(frame, Point::new(x, y), Size::new(width, height), tint);
+        let left = x.max(HEADER_WIDTH) + 4.0;
+        let name = timeline::fit(&format!("+ {}", source_name(app, source)), x + width - left - 2.0);
+        timeline::label(frame, name, Point::new(left, y + (height - theme::SMALL) / 2.0 - 1.0), theme::TEXT);
     }
 
     fn clip_rect(&self, clip: &Clip) -> Rectangle {
@@ -395,13 +446,9 @@ impl canvas::Program for Arrangement<'_> {
                         Some(canvas::Action::request_redraw().and_capture())
                     }
                     (Button::Left, None) => {
-                        let app = self.app;
-                        let start = if timeline::snap_bypass(modifiers) {
-                            tick.max(0.0) as Ticks
-                        } else {
-                            app.project.grid.snap_floor(tick.max(0.0) as Ticks, app.project.signature)
-                        };
-                        state.drag = Some(Drag::Clips { tick: start as f64, track });
+                        let start = self.placement(tick, modifiers);
+                        // Drag relative to the actual press, not the snapped left edge.
+                        state.drag = Some(Drag::Clips { tick, track });
                         publish(Message::Add { start, track: track as usize })
                     }
                     (Button::Right, Some((id, _))) => {
@@ -454,7 +501,7 @@ impl canvas::Program for Arrangement<'_> {
         }
     }
 
-    fn draw(&self, state: &CanvasState, frame: &mut Frame, bounds: Rectangle, _cursor: mouse::Cursor) {
+    fn draw(&self, state: &CanvasState, frame: &mut Frame, bounds: Rectangle, cursor: mouse::Cursor) {
         let app = self.app;
         let playlist = self.state();
         let size = bounds.size();
@@ -485,6 +532,10 @@ impl canvas::Program for Arrangement<'_> {
         }
         if let Some(take) = app.session.current_take() {
             self.draw_take(frame, take);
+        }
+
+        if state.drag.is_none() && let Some(p) = cursor.position_in(bounds) {
+            self.draw_placement(frame, p);
         }
 
         if let Some(Drag::Box { from, to, .. }) = state.drag {

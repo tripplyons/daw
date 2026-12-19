@@ -30,6 +30,7 @@ pub(super) struct Roll<'a> {
 #[derive(Debug, Clone, Copy)]
 enum Drag {
     Notes { tick: f64, key: i32 },
+    Draw { start: Ticks, down_x: f32, sizing: bool },
     Box { from: Point, to: Point, additive: bool },
     /// Moving the pattern end in the ruler.
     End,
@@ -87,6 +88,12 @@ impl Roll<'_> {
         timeline::marker_tick(tick, self.app.project.grid, self.app.project.signature)
     }
 
+    fn placement(&self, p: Point, modifiers: Modifiers) -> Note {
+        let project = &self.app.project;
+        let start = timeline::placement_tick(self.tick_at(p.x), project.grid, project.signature, modifiers);
+        Note { start, length: self.state().length, key: self.key_at(p.y).clamp(0, 127) as u8, velocity: 0.8 }
+    }
+
     fn note_rect(&self, note: &Note) -> Rectangle {
         let view = self.state().time;
         let x = KEYS_WIDTH + view.x(note.start as f64);
@@ -134,6 +141,29 @@ impl Roll<'_> {
             };
             r.contains(p).then_some((i, edge))
         })
+    }
+}
+
+/// Leave the viewport alone if any note is visible. Otherwise bring the
+/// first note into view (for example when switching from bass to keys).
+pub(super) fn reveal_notes(app: &mut App) {
+    let Some(size) = app.ui.sizes.borrow().get("piano-roll").copied() else { return };
+    let roll = Roll { app, focused: true };
+    let bottom = Roll::lane_top(size.height).unwrap_or(size.height);
+    let lane = notes(app);
+    let Some(first) = lane.first().copied() else { return };
+    if lane.iter().any(|n| {
+        let r = roll.note_rect(n);
+        r.x < size.width && r.x + r.width > KEYS_WIDTH && r.y < bottom && r.y >= RULER_HEIGHT
+    }) { return; }
+    let r = roll.note_rect(&first);
+    let state = &mut app.piano_roll;
+    if r.y >= bottom || r.y < RULER_HEIGHT {
+        let rows = ((bottom - RULER_HEIGHT) / state.key_height).max(1.0) as i32;
+        state.top_key = (i32::from(first.key) + rows / 2).min(127);
+    }
+    if r.x >= size.width || r.x + r.width <= KEYS_WIDTH {
+        state.time.scroll = (first.start as f64 - state.time.ticks(24.0)).max(0.0);
     }
 }
 
@@ -187,16 +217,11 @@ impl canvas::Program for Roll<'_> {
                         state.drag = Some(Drag::Box { from: p, to: p, additive: modifiers.shift() });
                         Some(canvas::Action::request_redraw().and_capture())
                     }
-                    (Button::Left, None) if let Some(channel) = self.ghost_at(p) => publish(Message::Channel(channel)),
+                    (Button::Left, None) if !modifiers.shift() && let Some(channel) = self.ghost_at(p) => publish(Message::Channel(channel)),
                     (Button::Left, None) => {
-                        let app = self.app;
-                        let start = if timeline::snap_bypass(modifiers) {
-                            tick.max(0.0) as Ticks
-                        } else {
-                            app.project.grid.snap_floor(tick.max(0.0) as Ticks, app.project.signature)
-                        };
-                        state.drag = Some(Drag::Notes { tick: start as f64, key });
-                        publish(Message::Add { start, key: key as u8 })
+                        let Note { start, key, .. } = self.placement(p, modifiers);
+                        state.drag = Some(Drag::Draw { start, down_x: p.x, sizing: false });
+                        publish(Message::Add { start, key })
                     }
                     (Button::Right, Some((index, _))) => publish(Message::Delete(index)),
                     (Button::Right, None) => Some(canvas::Action::capture()),
@@ -206,6 +231,17 @@ impl canvas::Program for Roll<'_> {
             canvas::Event::Mouse(MouseEvent::CursorMoved { .. }) => {
                 let p = cursor.position_from(bounds.position())?;
                 match state.drag.as_mut()? {
+                    Drag::Draw { start, down_x, sizing } => {
+                        // A small wobble during a click keeps the preset duration.
+                        if !*sizing && p.x - *down_x < 3.0 { return Some(canvas::Action::capture()); }
+                        *sizing = true;
+                        let project = &self.app.project;
+                        let bypass = timeline::snap_bypass(state.modifiers);
+                        let min = project.grid.step(project.signature).filter(|_| !bypass).unwrap_or(1);
+                        let span = self.tick_at(p.x) - *start as f64;
+                        let length = timeline::snap_delta(span, project.grid, project.signature, bypass).max(min as i64);
+                        publish(Message::Draw(length as Ticks))
+                    }
                     Drag::Notes { tick, key } => publish(Message::Drag {
                         ticks: self.tick_at(p.x) - *tick,
                         keys: self.key_at(p.y) - *key,
@@ -230,7 +266,7 @@ impl canvas::Program for Roll<'_> {
                 }
             }
             canvas::Event::Mouse(MouseEvent::ButtonReleased(_)) => match state.drag.take()? {
-                Drag::Notes { .. } => publish(Message::End),
+                Drag::Notes { .. } | Drag::Draw { .. } => publish(Message::End),
                 Drag::End => Some(canvas::Action::publish(AppMessage::EndEdit).and_capture()),
                 Drag::Seek { tick } => publish(Message::Seek(tick)),
                 Drag::Velocity => Some(canvas::Action::publish(AppMessage::EndEdit).and_capture()),
@@ -297,8 +333,11 @@ impl canvas::Program for Roll<'_> {
 
         // Other channels, dimmed in their own colors, for context. The
         // hovered one is brighter and named.
-        let point = cursor.position_in(bounds).filter(|p| p.x >= KEYS_WIDTH && p.y < lane && self.hit(*p).is_none());
-        let hovered_ghost = point.and_then(|p| self.ghost_at(p));
+        let point = cursor.position_in(bounds).filter(|p| {
+            state.drag.is_none() && !timeline::box_select(app.ui.modifiers) && p.x >= KEYS_WIDTH
+                && p.y >= RULER_HEIGHT && p.y < lane && self.hit(*p).is_none()
+        });
+        let hovered_ghost = point.filter(|_| !app.ui.modifiers.shift()).and_then(|p| self.ghost_at(p));
         if roll.ghosts && let Some(pattern) = app.project.pattern(app.selected_pattern) {
             for lane in pattern.lanes.iter().filter(|l| Some(l.channel) != app.selected_channel) {
                 let amount = if hovered_ghost == Some(lane.channel) { 0.45 } else { 0.22 };
@@ -311,6 +350,11 @@ impl canvas::Program for Roll<'_> {
         }
 
         let channel_color = app.selected_channel.map_or(theme::FILL, |c| theme::rgb(app.project.channel_color(c)));
+        if let Some(p) = point && hovered_ghost.is_none() {
+            let note = self.placement(p, app.ui.modifiers);
+            let r = self.note_rect(&note);
+            timeline::preview(frame, Point::new(r.x, r.y + 1.0), Size::new(r.width - 1.0, r.height - 2.0), channel_color);
+        }
         for (index, note) in notes(app).iter().enumerate() {
             let r = self.note_rect(note);
             if r.x + r.width < KEYS_WIDTH {
@@ -335,7 +379,7 @@ impl canvas::Program for Roll<'_> {
         if let (Some(channel), Some(p)) = (hovered_ghost, point)
             && let Some(channel) = app.project.channel(channel)
         {
-            let name = format!("{}: click to edit", channel.name);
+            let name = format!("{}: click to edit · Shift-click to layer", channel.name);
             let width = name.chars().count() as f32 * 6.4 + 10.0;
             let at = Point::new((p.x + 12.0).min(size.width - width).max(KEYS_WIDTH), (p.y - 22.0).max(RULER_HEIGHT));
             frame.round_rectangle(at, Size::new(width, 18.0), 4.0, theme::POPOVER);
@@ -413,13 +457,13 @@ impl canvas::Program for Roll<'_> {
         let Some(p) = cursor.position_in(bounds) else { return mouse::Interaction::default() };
         match (state.drag, self.hit(p)) {
             (Some(Drag::Notes { .. }), _) => mouse::Interaction::Grabbing,
-            (Some(Drag::End), _) => mouse::Interaction::ResizingHorizontally,
+            (Some(Drag::End | Drag::Draw { .. }), _) => mouse::Interaction::ResizingHorizontally,
             (Some(Drag::Velocity), _) => mouse::Interaction::ResizingVertically,
             _ if p.x >= KEYS_WIDTH && Self::lane_top(bounds.height).is_some_and(|top| p.y >= top) => mouse::Interaction::ResizingVertically,
             _ if p.y < RULER_HEIGHT && p.x >= KEYS_WIDTH && self.near_end(p.x) => mouse::Interaction::ResizingHorizontally,
             (_, Some((_, Some(_)))) => mouse::Interaction::ResizingHorizontally,
             (_, Some(_)) => mouse::Interaction::Grab,
-            (None, None) if self.ghost_at(p).is_some() => mouse::Interaction::Pointer,
+            (None, None) if !self.app.ui.modifiers.shift() && self.ghost_at(p).is_some() => mouse::Interaction::Pointer,
             _ if p.x < KEYS_WIDTH && p.y >= RULER_HEIGHT => mouse::Interaction::Pointer,
             _ if p.x >= KEYS_WIDTH && p.y >= RULER_HEIGHT => mouse::Interaction::Crosshair,
             _ => mouse::Interaction::default(),
@@ -505,6 +549,49 @@ mod tests {
         // Shift on an edge resizes instead of copying.
         let (message, _) = press(&app, &mut CanvasState::default(), Button::Left, Modifiers::SHIFT, Point::new(r.x + 2.0, y));
         assert!(matches!(message, Some(AppMessage::PianoRoll(Message::Begin { edge: Some(Edge::Start), pick: Pick::Replace, .. }))));
+    }
+
+    #[test]
+    fn drawing_holds_the_previewed_start_and_pitch_and_ignores_click_jitter() {
+        let mut app = App::boot().0;
+        app.project.grid = daw_model::time::Grid::Division(16);
+        let _ = app.update(Message::Length(960).into());
+        let roll = Roll { app: &app, focused: true };
+        let p = Point::new(KEYS_WIDTH + app.piano_roll.time.x(210.0), 100.0);
+        let preview = roll.placement(p, Modifiers::empty());
+        let mut state = CanvasState::default();
+        let down = press(&app, &mut state, Button::Left, Modifiers::empty(), p).0.unwrap();
+        let _ = app.update(down);
+        let drag = |app: &App, state: &mut CanvasState, x| {
+            let position = Point::new(x, 122.0);
+            let event = canvas::Event::Mouse(MouseEvent::CursorMoved { position });
+            Roll { app, focused: true }.update(state, &event, BOUNDS, Cursor::Available(position)).unwrap().into_inner().0
+        };
+        assert!(drag(&app, &mut state, p.x + 1.0).is_none());
+        assert_eq!(notes(&app), &[preview]);
+        for tick in [480.0, 730.0] {
+            let message = drag(&app, &mut state, KEYS_WIDTH + app.piano_roll.time.x(tick)).unwrap();
+            let _ = app.update(message);
+        }
+        let _ = app.update(Message::End.into());
+        assert_eq!(notes(&app), &[Note { length: 720, ..preview }]);
+        assert_eq!(app.piano_roll.length, 720);
+        let _ = app.update(AppMessage::Action(crate::keys::Action::Undo));
+        assert!(notes(&app).is_empty());
+    }
+
+    #[test]
+    fn shift_layers_a_note_instead_of_switching_to_the_ghost() {
+        let mut app = App::boot().0;
+        let original = app.selected_channel.unwrap();
+        let _ = app.update(Message::Add { start: 960, key: 72 }.into());
+        let _ = app.update(Message::End.into());
+        let p = note_point(&app);
+        let _ = app.update(crate::panels::channel_rack::Message::AddSynth.into());
+        assert!(app.piano_roll.selected.is_empty());
+        let click = |mods| press(&app, &mut CanvasState::default(), Button::Left, mods, p).0;
+        assert!(matches!(click(Modifiers::empty()), Some(AppMessage::PianoRoll(Message::Channel(id))) if id == original));
+        assert!(matches!(click(Modifiers::SHIFT), Some(AppMessage::PianoRoll(Message::Add { start: 960, key: 72 }))));
     }
 
     #[test]

@@ -130,7 +130,7 @@ impl App {
             Panel::Browser => browser::view(self),
             Panel::ChannelRack => channel_rack::view(self),
             Panel::PianoRoll => piano_roll::view(self, focused),
-            Panel::Playlist => playlist::view(self, focused),
+            Panel::Playlist => playlist::view(self, rect.width),
             Panel::Mixer => mixer::view(self),
             Panel::Automation => automation::view(self, focused),
             Panel::Parameters => parameters::view(self),
@@ -182,7 +182,7 @@ impl App {
             Panel::Browser if width >= 70.0 => tools.push(panels::ghost("Rescan", Message::Rescan)),
             Panel::Playlist => {
                 if width >= 40.0 { tools.push(panels::help(Btn::new("Fit").ghost().icon(&icons::EXPAND).build(playlist::Message::FitSong), "Zoom to show the whole song")); }
-                if width >= 180.0 { tools.push(playlist::brush_picker(self, 120.0)); }
+                if width >= 180.0 { tools.push(panels::labeled("Snap", panels::pick_sized("playlist-grid", daw_model::time::Grid::CHOICES.to_vec(), Some(self.project.grid), "Snap", 70.0, |g| playlist::Message::Grid(g).into()))); }
                 if width >= 270.0 { tools.push(Btn::new("Audio").icon(&icons::PLUS).ghost().help(panels::action_hint(self, Action::ImportAudio)).build(Message::Action(Action::ImportAudio))); }
                 if width >= 350.0 { tools.push(Btn::new("Track").icon(&icons::PLUS).ghost().help("Add a playlist track").build(playlist::Message::AddTrack)); }
                 if width >= 440.0 { tools.push(panels::help(Btn::new("Stretch").ghost().on(self.playlist.stretch_mode).build(playlist::Message::StretchMode), "Stretch audio by dragging a clip edge; off trims the clip")); }
@@ -192,11 +192,16 @@ impl App {
                 if width >= 170.0 { tools.push(Btn::new("Sample").icon(&icons::PLUS).ghost().help("Load a WAV file into a sampler channel").build(channel_rack::Message::AddSampler)); }
             }
             Panel::PianoRoll => {
-                if width >= 110.0 { tools.push(piano_roll::channel_picker(self, 110.0)); }
-                if width >= 230.0 {
+                if width >= 90.0 {
+                    let picker = piano_roll::instrument_picker(self, "roll-instrument", width.min(116.0));
+                    tools.push(if width >= 568.0 { panels::labeled("Instrument", picker) } else { picker });
+                }
+                if width >= 276.0 { tools.push(panels::labeled("Pattern", self.pattern_picker("roll-pattern", 104.0))); }
+                if width >= 388.0 {
                     tools.push(panels::labeled("Snap", panels::pick_sized("piano-snap", daw_model::time::Grid::CHOICES.to_vec(), Some(self.project.grid), "Snap", 70.0, |g| piano_roll::Message::Grid(g).into())));
                 }
-                if width >= 310.0 { tools.push(piano_roll::ghosts_toggle(self)); }
+                if width >= 500.0 { tools.push(piano_roll::length_picker(self, "roll-length")); }
+                if width >= 668.0 { tools.push(piano_roll::ghosts_toggle(self)); }
             }
             Panel::Mixer if width >= 90.0 => tools.push(Btn::new("Insert").icon(&icons::PLUS).ghost().help("Add a mixer insert").build(mixer::Message::AddInsert)),
             Panel::Automation if width >= 170.0 => {
@@ -213,12 +218,12 @@ impl App {
         row().gap(4.0).center_y().children(tools)
     }
 
-    fn pattern_picker(&self, width: f32) -> El {
+    fn pattern_picker(&self, key: &str, width: f32) -> El {
         let choices = self.project.patterns.iter().map(|p| Choice::new(p.name.clone(), Message::SelectPattern(p.id), p.id == self.selected_pattern)).collect();
         let current = self.project.pattern(self.selected_pattern).map(|p| p.name.clone());
         let selected: PatternId = self.selected_pattern;
         panels::help(
-            widgets::select("pattern", current, "Pattern", choices, width)
+            widgets::select(key, current, "Pattern", choices, width)
                 .on_secondary_press(move |app: &mut App, _, tx: &mut Tx| ui::send(app, tx, menu::Message::Open(menu::Item::Pattern(selected)).into())),
             "Selected pattern; right-click to rename or clone",
         )
@@ -231,7 +236,7 @@ impl App {
         if let Some(bars) = bars && !choices.contains(&bars) { choices.push(bars); }
         col().gap(10.0).padding(12.0)
             .child(widgets::section("Pattern"))
-            .child(self.pattern_picker(260.0))
+            .child(self.pattern_picker("pattern-tools", 260.0))
             .child(row().gap(8.0).center_y()
                 .child(widgets::label("Length"))
                 .child(panels::pick_sized("pattern-bars", choices, bars, "Bars", 64.0, Message::PatternBars))
@@ -274,7 +279,7 @@ impl App {
         let mut left = row().gap(8.0).center_y().child(play).child(stop).child(clock).child(tempo).child(mode);
         left = left.child(widgets::divider());
         if wide >= 900.0 {
-            left = left.child(self.pattern_picker(150.0))
+            left = left.child(self.pattern_picker("pattern", 150.0))
                 .child(panels::help(Btn::new("").icon(&icons::MORE).ghost().build(menu::Message::Open(menu::Item::PatternTools)), "Pattern length, new pattern, and clone"));
         } else {
             left = left.child(Btn::new("Pattern").ghost().build(menu::Message::Open(menu::Item::PatternTools)));

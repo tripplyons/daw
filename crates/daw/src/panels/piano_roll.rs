@@ -19,7 +19,7 @@ use super::timeline::{self, Edge, Pick, RULER_HEIGHT, TimeView};
 use super::pick_sized;
 use crate::app::{App, Message as AppMessage};
 use crate::input::{Key, Modifiers, key::Named};
-use crate::ui::{canvas, widgets::{self, Choice}};
+use crate::ui::{canvas, icons, widgets::{self, Btn, Choice}};
 
 mod roll;
 use roll::Roll;
@@ -91,6 +91,7 @@ pub enum Message {
     /// Alt+scroll: key height, keeping the key under `y` in place.
     ZoomKeys { steps: f32, y: f32 },
     Add { start: Ticks, key: u8 },
+    Draw(Ticks),
     /// Press on a note: pick it, then drag it, an edge of it, or copies.
     Begin { index: usize, edge: Option<Edge>, pick: Pick },
     Drag { ticks: f64, keys: i32, bypass: bool },
@@ -108,6 +109,7 @@ pub enum Message {
     /// drag across the velocity lane is one undo step.
     PaintVelocity { tick: f64, value: f32 },
     Grid(Grid),
+    Length(Ticks),
     Channel(ChannelId),
     /// Show or hide other channels' notes.
     Ghosts,
@@ -152,6 +154,14 @@ fn stop_preview(app: &mut App) {
     if let Some((node, key)) = app.piano_roll.sounding.take() {
         app.session.note(node, key, 0.0);
     }
+}
+
+/// Note indices and held previews belong to the old channel and pattern.
+pub(crate) fn target_changed(app: &mut App) {
+    stop_preview(app);
+    app.piano_roll.cancel_drag();
+    app.piano_roll.selected.clear();
+    roll::reveal_notes(app);
 }
 
 /// Sort notes by start and keep the selection pointing at the same notes.
@@ -242,6 +252,15 @@ pub fn update(app: &mut App, message: Message) {
             app.piano_roll.drag_changed = true;
             app.piano_roll.grabbed_key = Some(key);
             preview(app, key);
+            app.edited();
+        }
+        Message::Draw(length) => {
+            // The press already added the note and checkpointed this gesture.
+            let Some(&(index, _)) = app.piano_roll.originals.first() else { return };
+            let Some(note) = notes_mut(app).and_then(|notes| notes.get_mut(index)) else { return };
+            if note.length == length { return; }
+            note.length = length;
+            app.piano_roll.length = length;
             app.edited();
         }
         Message::Begin { index, edge, pick } => {
@@ -370,10 +389,8 @@ pub fn update(app: &mut App, message: Message) {
             app.edited();
         }
         Message::Grid(grid) => app.project.grid = grid,
-        Message::Channel(id) => {
-            super::channel_rack::select(app, id);
-            app.piano_roll.selected.clear();
-        }
+        Message::Length(length) => app.piano_roll.length = length.max(1),
+        Message::Channel(id) => super::channel_rack::select(app, id),
         Message::Ghosts => app.piano_roll.ghosts = !app.piano_roll.ghosts,
     }
 }
@@ -465,26 +482,53 @@ pub fn key(app: &mut App, key: &Key, modifiers: Modifiers) -> bool {
     true
 }
 
-/// The channel whose notes the piano roll edits.
-pub fn channel_picker(app: &App, width: f32) -> El {
-    let choices = app.project.channels.iter()
-        .map(|c| Choice::new(c.name.clone(), Message::Channel(c.id), Some(c.id) == app.selected_channel))
-        .collect();
+pub fn instrument_picker(app: &App, key: &str, width: f32) -> El {
+    let pattern = app.project.pattern(app.selected_pattern);
     let current = app.selected_channel.and_then(|id| app.project.channel(id)).map(|c| c.name.clone());
-    widgets::select_with("roll-channel", current, "Channel", choices, width, Some("Channel to edit".into()))
+    let mut choices: Vec<_> = app.project.channels.iter().map(|channel| {
+        let id = channel.id;
+        let count = pattern.map_or(0, |p| p.notes(id).len());
+        let mut choice = Choice::new(channel.name.clone(), Message::Channel(id), Some(id) == app.selected_channel);
+        choice.detail = Some(if count == 1 { "1 note".into() } else { format!("{count} notes") });
+        choice.tint = Some(crate::theme::rgb(app.project.channel_color(id)));
+        choice
+    }).collect();
+    choices.push(Choice::new("+ Add synth", super::channel_rack::Message::AddSynth, false));
+    choices.push(Choice::new("+ Load sample…", super::channel_rack::Message::AddSampler, false));
+    widgets::select_with(key, current, "Instrument", choices, width, Some("Choose the instrument to edit in this pattern".into()))
+}
+
+/// Duration is independent of snap: short notes can start on a coarse grid.
+pub fn length_picker(app: &App, key: &str) -> El {
+    let length = app.piano_roll.length;
+    // Prefer musical fractions for drawn spans that aren't presets, e.g. 7/16.
+    let whole = Ticks::from(daw_model::time::TICKS_PER_BEAT) * 4;
+    let mut current = [1, 2, 4, 8, 16, 32, 64].into_iter().find_map(|den| {
+        let step = whole / den;
+        length.is_multiple_of(step).then(|| format!("{}/{den}", length / step))
+    }).unwrap_or_else(|| format!("{length}t"));
+    let choices = Grid::CHOICES.into_iter().filter_map(|grid| {
+        let ticks = grid.step(app.project.signature)?;
+        let chosen = ticks == length;
+        if chosen { current = grid.label(); }
+        Some(Choice::new(grid.label(), Message::Length(ticks), chosen))
+    }).collect();
+    let picker = widgets::select(key, Some(current), "Length", choices, 72.0);
+    super::help(super::labeled("Length", picker), format!("New note length: {length} ticks. Drag to draw a different length."))
 }
 
 /// The toggle for other channels' notes.
 pub fn ghosts_toggle(app: &App) -> El {
     super::help(
         super::toggle("Ghost notes", app.piano_roll.ghosts, Message::Ghosts.into()),
-        "Show other channels' notes in this pattern. Click one to edit its channel.",
+        "Show other channels' notes in this pattern. Click one to edit its channel, or Shift-click to layer a note.",
     )
 }
 
 pub fn toolbar(app: &App) -> El {
     super::bar(vec![
-        channel_picker(app, 150.0),
+        instrument_picker(app, "roll-tools-instrument", 150.0),
+        length_picker(app, "roll-tools-length"),
         ghosts_toggle(app),
         super::labeled("Snap", pick_sized("roll-snap", Grid::CHOICES.to_vec(), Some(app.project.grid), "Snap", 0.0, |g| Message::Grid(g).into())),
     ])
@@ -494,12 +538,21 @@ pub fn view(app: &App, focused: bool) -> El {
     let canvas = canvas::view(app, "piano-roll", move |app| Box::new(Roll { app, focused }));
     let empty = app.project.pattern(app.selected_pattern).is_some_and(|p| p.lanes.iter().all(|l| l.notes.is_empty()));
     let channel = app.selected_channel.and_then(|id| app.project.channel(id));
-    let Some(channel) = channel.filter(|_| empty) else { return canvas };
+    let Some(channel) = channel else {
+        return super::empty_state("Choose an instrument", &["Add a synth or load a sample to start drawing notes.".into()], vec![
+            Btn::new("Synth").icon(&icons::PLUS).build(super::channel_rack::Message::AddSynth),
+            Btn::new("Sample").icon(&icons::PLUS).build(super::channel_rack::Message::AddSampler),
+        ]);
+    };
+    // Keep the same canvas path when the hint disappears so Rune keeps
+    // pointer capture throughout the first drag on a blank pattern.
+    let editor = rune::el().w_full().h_full().child(canvas);
+    if !empty || matches!(app.ui.pointer, Some(("piano-roll", _))) { return editor; }
     let lines = vec![
-        format!("Click to draw a note for {}. Drag either end to change its length.", channel.name),
+        format!("Click to place a note for {}. Drag to set its length.", channel.name),
         format!("Right-click a note to delete it. {}+drag selects; Shift+drag copies.", timeline::COMMAND),
     ];
     let hint = super::empty_state("Empty pattern", &lines, Vec::new());
     // Presses pass through the hint to the canvas.
-    rune::el().w_full().h_full().child(canvas).child(hint.absolute(0.0, 0.0).w_full().h_full().inert())
+    editor.child(hint.absolute(0.0, 0.0).w_full().h_full().inert())
 }

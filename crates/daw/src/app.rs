@@ -425,13 +425,39 @@ impl App {
         }
     }
 
+    /// The transport, roll and playlist share one pattern. Keep the current
+    /// instrument when it has notes here; otherwise show a populated lane.
+    pub fn select_pattern(&mut self, id: PatternId) {
+        let Some(pattern) = self.project.pattern(id) else { return };
+        self.playlist.brush = Some(ClipSource::Pattern(id));
+        if id == self.selected_pattern { return; }
+        self.pattern_start = 0.0;
+        self.selected_pattern = id;
+        if self.selected_channel.is_none_or(|c| pattern.notes(c).is_empty())
+            && let Some(lane) = pattern.lanes.iter().find(|l| !l.notes.is_empty())
+        {
+            channel_rack::select(self, lane.channel);
+        } else {
+            piano_roll::target_changed(self);
+        }
+        if let PlayMode::Pattern(_) = self.mode {
+            self.mode = PlayMode::Pattern(id);
+            self.refresh();
+        }
+    }
+
     fn validate_selection(&mut self) {
         // The menu's item may be gone.
         self.menu = None;
         if self.project.pattern(self.selected_pattern).is_none() {
             self.selected_pattern = self.project.patterns[0].id;
         }
-        if self.selected_channel.is_some_and(|c| self.project.channel(c).is_none()) {
+        self.playlist.brush = self.playlist.brush.filter(|source| match *source {
+            ClipSource::Pattern(id) => id == self.selected_pattern,
+            ClipSource::Automation(id) => self.project.automation_clip(id).is_some(),
+            ClipSource::Audio(id) => self.project.channel(id).is_some_and(|c| matches!(c.source, daw_model::Source::Audio { .. })),
+        });
+        if self.selected_channel.is_none_or(|c| self.project.channel(c).is_none()) {
             self.selected_channel = self.project.channels.first().map(|c| c.id);
         }
         if self.project.mixer.insert(self.selected_insert).is_none() {
@@ -654,18 +680,7 @@ impl App {
                     self.edited();
                 }
             }
-            Message::SelectPattern(id) => {
-                if id != self.selected_pattern {
-                    self.pattern_start = 0.0;
-                }
-                self.selected_pattern = id;
-                self.piano_roll.selected.clear();
-                if let PlayMode::Pattern(_) = self.mode {
-                    self.mode = PlayMode::Pattern(id);
-                    self.refresh();
-                }
-                self.playlist.brush = Some(ClipSource::Pattern(id));
-            }
+            Message::SelectPattern(id) => self.select_pattern(id),
             Message::PatternBars(bars) => {
                 self.checkpoint();
                 let bar = self.project.signature.ticks_per_bar();

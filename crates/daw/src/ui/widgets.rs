@@ -255,14 +255,19 @@ pub fn empty_state(title: &str, lines: &[String], actions: Vec<El>) -> El {
 pub struct Choice {
     pub label: String,
     pub detail: Option<String>,
+    pub tint: Option<Color>,
     pub message: Message,
     pub chosen: bool,
 }
 
 impl Choice {
     pub fn new(label: impl Into<String>, message: impl Into<Message>, chosen: bool) -> Self {
-        Choice { label: label.into(), detail: None, message: message.into(), chosen }
+        Choice { label: label.into(), detail: None, tint: None, message: message.into(), chosen }
     }
+}
+
+fn choice_dot(tint: Color) -> El {
+    el().size(8.0, 8.0).radius(4.0).fill(tint)
 }
 
 /// An open dropdown list, anchored to the control that opened it.
@@ -281,9 +286,12 @@ pub fn select(key: &str, current: Option<String>, placeholder: &str, choices: Ve
 pub fn select_with(key: &str, current: Option<String>, placeholder: &str, choices: Vec<Choice>, width: f32, help: Option<String>) -> El {
     let empty = current.is_none();
     let shown = current.unwrap_or_else(|| placeholder.to_string());
-    let open = Dropdown { key: format!("select:{key}"), choices, width: width.max(120.0) };
+    let tint = choices.iter().find(|c| c.chosen).and_then(|c| c.tint);
+    let menu_width = if choices.iter().any(|c| c.detail.is_some()) { 260.0 } else { 120.0 };
+    let open = Dropdown { key: format!("select:{key}"), choices, width: width.max(menu_width) };
     let mut trigger = row().key(open.key.clone()).w(width).h(theme::CONTROL_HEIGHT).pl(9.0).pr(4.0).gap(4.0).center_y()
         .radius(theme::RADIUS).fill(C.raised).border(1.0, C.border)
+        .children(tint.map(choice_dot))
         .child(text(shown).font(theme::LABEL).color(if empty { C.text_faint } else { C.text }).single_line().truncate().grow(1.0).shrink())
         .child(icon(&super::icons::CHEVRON, 12.0).color(C.text_faint))
         .hover(C.hover)
@@ -305,6 +313,7 @@ pub fn dropdown_layer(app: &App) -> Option<El> {
         let message = choice.message.clone();
         let mut item = row().h(26.0).px(8.0).gap(8.0).center_y().radius(theme::RADIUS - 2.0)
             .child(el().w(14.0).child_if(choice.chosen, || icon(&super::icons::CHECK, 12.0).color(C.accent)))
+            .children(choice.tint.map(choice_dot))
             .child(text(choice.label.clone()).font(theme::BODY).color(C.text).single_line().truncate().grow(1.0).shrink())
             .hover(C.hover)
             .press(C.press)

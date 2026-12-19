@@ -36,9 +36,11 @@ Messages such as "saved" or "undo: changed pattern chords" appear for a few seco
 
 On macOS, the menu bar has File, Edit, View, Transport, and Window menus that list every command with its shortcut.
 
-The playlist header has a brush picker. It chooses the pattern, automation clip, or audio clip that a click on an empty part of a track places.
+In the playlist, choose a pattern, automation clip, or audio clip under **Place clip**. Hover an empty track to preview placement and click to place it. Click the body of an existing clip to use its source, or double-click to open it. Selecting a pattern also updates the transport and piano roll.
 
-In the piano roll, hover the keyboard to see each key's name. Press a key to hear it for as long as you hold the button, and to select every note at that pitch. Drag along the keys to hear each one in turn and select the notes in that range. A note you place or grab also sounds until you let go. Hold Cmd or Shift to add to the selection. Notes from the pattern's other channels show as dim ghost notes. Hover one to see its channel, and click it to edit that channel. The "ghosts" button hides them. When the roll is at least 220 points tall, a velocity lane runs along its bottom. Drag across the lane to set the velocity of the notes at each point. One undo reverts the whole drag.
+Use the instrument dropdown in the piano roll header to switch instruments, add a synth, or load a sample. The menu shows how many notes each instrument has in this pattern. Click to place a note at the displayed **Length**, or drag right to draw a different length and reuse it for the next note. **Snap** controls spacing independently of note length. Hold Alt to bypass snapping. In the playlist, use **All** when more clip sources are available.
+
+In the piano roll, hover the keyboard to see each key's name. Press a key to hear it for as long as you hold the button, and to select every note at that pitch. Drag along the keys to hear each one in turn and select the notes in that range. A note you place or grab also sounds until you let go. Hold Cmd or Shift to add to the selection. Notes from the pattern's other channels show as dim ghost notes. Hover one to see its channel, and click it to edit that channel. Shift-click it to layer a note on the current instrument instead. The "Ghost notes" button hides them. When the roll is at least 220 points tall, a velocity lane runs along its bottom. Drag across the lane to set the velocity of the notes at each point. One undo reverts the whole drag.
 
 ## Build with Bazel
 
@@ -86,7 +88,7 @@ Audio clips play part of a WAV file at its own speed, without following tempo ch
 
 - Import: press Cmd+I, click "+ audio" in the playlist toolbar, or drop WAV files on the window. The clip starts at the song start marker on the first free track.
 - Record: press Cmd+Shift+A or click "audio" in the recording row to arm the default input device, then play in song mode. Each stretch of playback becomes a take, written to the recordings folder and placed on the first free track. Saving the project embeds the take in the project file. Input latency is compensated. Click "audio" again to disarm. The app asks for microphone access the first time.
-- Edit: drag a clip's left or right edge to trim it, Alt-click to split it, Shift-drag to copy it, and Cmd+C, Cmd+V, and Cmd+D to copy, paste, and duplicate it. After an import or a take, the playlist brush is that file, so a click places the whole file again.
+- Edit: drag a clip's left or right edge to trim it, Alt-click to split it, Shift-drag to copy it, and Cmd+C, Cmd+V, and Cmd+D to copy, paste, and duplicate it. After an import or a take, the selected clip source is that file, so a click places the whole file again.
 
 A take recorded over a loop keeps going past the loop end as one clip.
 
@@ -215,7 +217,7 @@ The piano roll, playlist, and automation editor follow FL Studio's mouse scheme,
 
 | Mouse | Action |
 | --- | --- |
-| Click empty space | Draw a note, place the brush clip, or add a point |
+| Click empty space | Draw a note, place the chosen clip, or add a point |
 | Drag a note, clip, or point | Move the selection |
 | Drag a note or clip edge | Resize from that end; the other end stays in place |
 | Cmd+drag | Select a box; add Shift to keep the current selection |
