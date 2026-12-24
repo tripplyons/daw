@@ -15,7 +15,7 @@ use crate::app::{App, Message as AppMessage};
 use crate::panels::timeline::{self, Clicks, RULER_HEIGHT, Wheel};
 use crate::theme;
 
-const AXIS_WIDTH: f32 = 56.0;
+pub(super) const AXIS_WIDTH: f32 = 56.0;
 const PAD: f32 = 8.0;
 const POINT_RADIUS: f32 = 3.5;
 const HIT_RADIUS: f32 = 6.0;
@@ -28,11 +28,15 @@ pub(super) struct Editor<'a> {
 enum Drag {
     Points { tick: f64, value: f32, origin: Point },
     Tension { index: usize, origin: f32, start: f32, rising: bool },
-    Box { from: Point, to: Point, additive: bool },
-    Stroke(Vec<Point>),
-    Line { from: Point, to: Point },
+    // These start from a tick and a value, not a spot on screen, so they
+    // stay put while the view scrolls under the pointer.
+    Box { from: (f64, f32), to: Point, additive: bool },
+    Stroke(Vec<(f64, f32)>),
+    Line { from: (f64, f32), to: Point },
     /// Moving the clip end in the ruler.
     End,
+    /// Moving the song position in the ruler; it is set on release.
+    Seek { tick: f64 },
 }
 
 #[derive(Debug, Default)]
@@ -68,6 +72,12 @@ impl Editor<'_> {
 
     fn tick(&self, x: f32) -> f64 {
         self.state().time.tick(x - AXIS_WIDTH)
+    }
+
+    /// Whether `x` is on the clip end handle in the ruler.
+    fn near_end(&self, x: f32) -> bool {
+        let clip = self.state().clip.and_then(|id| self.app.project.automation_clip(id));
+        clip.is_some_and(|c| (self.x(c.length as f64) - x).abs() <= HIT_RADIUS)
     }
 
     fn point_at(&self, p: Point, bounds: Rectangle) -> Option<usize> {
@@ -124,9 +134,9 @@ impl Editor<'_> {
     }
 
     /// Convert a freehand stroke into envelope points.
-    fn stroke_points(&self, stroke: &[Point], bounds: Rectangle, bypass: bool) -> (Ticks, Ticks, Vec<EnvPoint>) {
+    fn stroke_points(&self, stroke: &[(f64, f32)], bounds: Rectangle, bypass: bool) -> (Ticks, Ticks, Vec<EnvPoint>) {
         let mut samples: Vec<(f64, f32)> =
-            stroke.iter().map(|p| (self.tick(p.x).max(0.0), self.value(p.y, bounds).clamp(0.0, 1.0))).collect();
+            stroke.iter().map(|&(tick, value)| (tick.max(0.0), value.clamp(0.0, 1.0))).collect();
         samples.sort_by(|a, b| a.0.total_cmp(&b.0));
         samples.dedup_by(|a, b| (a.0 - b.0).abs() < 1.0);
         let (Some(first), Some(last)) = (samples.first().copied(), samples.last().copied()) else { return (0, 0, Vec::new()) };
@@ -211,8 +221,12 @@ impl canvas::Program for Editor<'_> {
             canvas::Event::Mouse(MouseEvent::ButtonPressed(button)) => {
                 let p = cursor.position_in(bounds)?;
                 if p.y < RULER_HEIGHT && p.x >= AXIS_WIDTH && *button == Button::Left {
-                    state.drag = Some(Drag::End);
-                    return publish(Message::ClipEnd(self.tick(p.x)));
+                    if self.near_end(p.x) {
+                        state.drag = Some(Drag::End);
+                        return publish(Message::ClipEnd(self.tick(p.x)));
+                    }
+                    state.drag = Some(Drag::Seek { tick: self.tick(p.x) });
+                    return redraw();
                 }
                 if p.y < RULER_HEIGHT || p.x < AXIS_WIDTH {
                     return None;
@@ -233,11 +247,11 @@ impl canvas::Program for Editor<'_> {
                 }
                 match tool {
                     Tool::Draw if !timeline::box_select(modifiers) => {
-                        state.drag = Some(Drag::Stroke(vec![p]));
+                        state.drag = Some(Drag::Stroke(vec![(tick, value)]));
                         return redraw();
                     }
                     Tool::Line if !timeline::box_select(modifiers) => {
-                        state.drag = Some(Drag::Line { from: p, to: p });
+                        state.drag = Some(Drag::Line { from: (tick, value), to: p });
                         return redraw();
                     }
                     _ => {}
@@ -266,7 +280,7 @@ impl canvas::Program for Editor<'_> {
                     return publish(Message::CycleShape(index));
                 }
                 if timeline::box_select(modifiers) {
-                    state.drag = Some(Drag::Box { from: p, to: p, additive: modifiers.shift() });
+                    state.drag = Some(Drag::Box { from: (tick, value), to: p, additive: modifiers.shift() });
                     return redraw();
                 }
                 let bypass = timeline::snap_bypass(modifiers);
@@ -302,7 +316,11 @@ impl canvas::Program for Editor<'_> {
                         redraw()
                     }
                     Drag::Stroke(stroke) => {
-                        stroke.push(p);
+                        stroke.push((self.tick(p.x), self.value(p.y, bounds)));
+                        redraw()
+                    }
+                    Drag::Seek { tick } => {
+                        *tick = self.tick(p.x);
                         redraw()
                     }
                     Drag::End => publish(Message::ClipEnd(self.tick(p.x))),
@@ -314,9 +332,11 @@ impl canvas::Program for Editor<'_> {
                     Drag::Points { .. } => publish(Message::End),
                     Drag::Tension { .. } => publish(Message::End),
                     Drag::End => Some(canvas::Action::publish(AppMessage::EndEdit).and_capture()),
+                    Drag::Seek { tick } => publish(Message::Seek(tick)),
                     Drag::Box { from, to, additive } => {
-                        let (t0, t1) = (self.tick(from.x.min(to.x)), self.tick(from.x.max(to.x)));
-                        let (v0, v1) = (self.value(from.y.max(to.y), bounds), self.value(from.y.min(to.y), bounds));
+                        let to = (self.tick(to.x), self.value(to.y, bounds));
+                        let (t0, t1) = (from.0.min(to.0), from.0.max(to.0));
+                        let (v0, v1) = (from.1.min(to.1), from.1.max(to.1));
                         publish(Message::BoxSelect { t0, t1, v0, v1, additive })
                     }
                     Drag::Stroke(stroke) => {
@@ -327,7 +347,7 @@ impl canvas::Program for Editor<'_> {
                         publish(Message::Replace { start, end, points })
                     }
                     Drag::Line { from, to } => {
-                        let a = self.snap(self.tick(from.x), self.value(from.y, bounds), bypass);
+                        let a = self.snap(from.0, from.1, bypass);
                         let b = self.snap(self.tick(to.x), self.value(to.y, bounds), bypass);
                         if a.0 == b.0 {
                             return redraw();
@@ -338,6 +358,11 @@ impl canvas::Program for Editor<'_> {
                     }
                 }
             }
+            canvas::Event::Mouse(MouseEvent::Cancelled) => match state.drag.take()? {
+                Drag::Points { .. } | Drag::Tension { .. } => publish(Message::Cancel),
+                Drag::End => Some(canvas::Action::publish(AppMessage::CancelEdit)),
+                _ => redraw(),
+            },
             canvas::Event::Mouse(MouseEvent::WheelScrolled { delta }) => {
                 let p = cursor.position_in(bounds)?;
                 let values = self.state().values;
@@ -417,23 +442,19 @@ impl canvas::Program for Editor<'_> {
 
         match &state.drag {
             Some(Drag::Box { from, to, .. }) => {
-                let top_left = Point::new(from.x.min(to.x), from.y.min(to.y));
-                let box_size = Size::new((from.x - to.x).abs(), (from.y - to.y).abs());
-                frame.fill_rectangle(top_left, box_size, Color { a: 0.08, ..theme::BRIGHT });
-                frame.stroke_rectangle(top_left, box_size, Stroke::default().with_color(theme::TEXT_DIM).with_width(1.0));
+                timeline::draw_box(frame, Point::new(self.x(from.0), self.y(from.1, bounds)), *to);
             }
             Some(Drag::Stroke(stroke)) if stroke.len() > 1 => {
                 let path = Path::new(|b| {
-                    b.move_to(stroke[0]);
-                    for p in &stroke[1..] {
-                        b.line_to(*p);
+                    for &(tick, value) in stroke {
+                        b.line_to(Point::new(self.x(tick), self.y(value, bounds)));
                     }
                 });
                 frame.stroke(&path, Stroke::default().with_color(theme::BRIGHT).with_width(1.0));
             }
             Some(Drag::Line { from, to }) => {
                 let bypass = timeline::snap_bypass(state.modifiers);
-                let a = self.snap(self.tick(from.x), self.value(from.y, bounds), bypass);
+                let a = self.snap(from.0, from.1, bypass);
                 let b = self.snap(self.tick(to.x), self.value(to.y, bounds), bypass);
                 let pa = Point::new(self.x(a.0 as f64), self.y(a.1, bounds));
                 let pb = Point::new(self.x(b.0 as f64), self.y(b.1, bounds));
@@ -468,9 +489,14 @@ impl canvas::Program for Editor<'_> {
         // Clip end handle in the ruler; drag it to change the length.
         let end_x = self.x(clip.length as f64).round();
         if end_x >= AXIS_WIDTH && end_x < size.width {
-            frame.fill_rectangle(Point::new(end_x - 1.0, 0.0), Size::new(2.0, RULER_HEIGHT), theme::TEXT_DIM);
+            let lit = matches!(state.drag, Some(Drag::End)) || state.drag.is_none() && state.hover.is_some_and(|p| p.y < RULER_HEIGHT && self.near_end(p.x));
+            timeline::draw_end_handle(frame, end_x, lit);
         }
         frame.fill_rectangle(Point::ORIGIN, Size::new(AXIS_WIDTH, RULER_HEIGHT), theme::HEADER);
+
+        if let Some(Drag::Seek { tick }) = state.drag {
+            timeline::draw_start_marker(frame, editor.time, AXIS_WIDTH, size.height, tick.max(0.0));
+        }
 
         // Readout of the dragged or hovered point, else the cursor position.
         let readout = match (&state.drag, state.hover) {
@@ -502,9 +528,10 @@ impl canvas::Program for Editor<'_> {
 
     fn mouse_interaction(&self, state: &CanvasState, bounds: Rectangle, cursor: mouse::Cursor) -> mouse::Interaction {
         let Some(p) = cursor.position_in(bounds) else { return mouse::Interaction::default() };
-        if matches!(state.drag, Some(Drag::End)) || (p.x >= AXIS_WIDTH && p.y < RULER_HEIGHT) {
+        if matches!(state.drag, Some(Drag::End)) || (p.x >= AXIS_WIDTH && p.y < RULER_HEIGHT && self.near_end(p.x)) {
             return mouse::Interaction::ResizingHorizontally;
         }
+        if p.y < RULER_HEIGHT && p.x >= AXIS_WIDTH { return mouse::Interaction::Pointer; }
         if p.x < AXIS_WIDTH || p.y < RULER_HEIGHT {
             return mouse::Interaction::default();
         }
@@ -521,5 +548,70 @@ impl canvas::Program for Editor<'_> {
             return mouse::Interaction::Grab;
         }
         mouse::Interaction::Crosshair
+    }
+
+    fn axes(&self, bounds: Rectangle) -> [canvas::Axis; 2] {
+        let editor = self.state();
+        let bar = self.app.project.signature.ticks_per_bar();
+        let length = editor.clip.and_then(|id| self.app.project.automation_clip(id)).map_or(bar, |c| c.length);
+        let width = bounds.width - AXIS_WIDTH;
+        let values = editor.values;
+        [
+            canvas::Axis::new(editor.time.scroll, editor.time.ticks(width.max(1.0)), (length + bar) as f64, AXIS_WIDTH, width, false),
+            canvas::Axis::new(f64::from(1.0 - values.high), f64::from(values.span()), 1.0, RULER_HEIGHT + PAD, self.height(bounds), false),
+        ]
+    }
+
+    fn show(&self, x: Option<f64>, y: Option<f64>) -> AppMessage {
+        Message::Show { scroll: x, top: y }.into()
+    }
+
+    fn zoom(&self, steps: [f32; 2], at: Point, bounds: Rectangle) -> AppMessage {
+        if steps[1] != 0.0 { return Message::Values(self.state().values.zoom(steps[1], self.value(at.y, bounds))).into(); }
+        Message::View(self.state().time.zoom(steps[0], at.x - AXIS_WIDTH)).into()
+    }
+
+    fn fit(&self) -> AppMessage {
+        Message::Fit.into()
+    }
+
+    fn edge_scroll(&self, state: &CanvasState) -> [bool; 2] {
+        match state.drag {
+            Some(Drag::Points { .. } | Drag::Box { .. } | Drag::Stroke(_) | Drag::Line { .. }) => [true, true],
+            Some(Drag::End | Drag::Seek { .. }) => [true, false],
+            Some(Drag::Tension { .. }) | None => [false, false],
+        }
+    }
+
+    fn hint(&self, state: &CanvasState, bounds: Rectangle, cursor: mouse::Cursor) -> String {
+        let command = timeline::COMMAND;
+        if let Some(drag) = &state.drag {
+            return match drag {
+                Drag::Points { .. } => "Shift keeps to one axis · Alt ignores snapping · Escape puts it back",
+                Drag::Tension { .. } => "Drag up or down to bend the curve · Escape puts it back",
+                Drag::Box { .. } => "Release to select the points in the box · Escape cancels",
+                Drag::Stroke(_) => "Release to replace what is under the stroke · Escape cancels",
+                Drag::Line { .. } => "Release to draw a ramp · Alt ignores snapping · Escape cancels",
+                Drag::End => "Drag to change the clip length · Escape cancels",
+                Drag::Seek { .. } => "Release to play the song from here",
+            }.into();
+        }
+        let Some(p) = cursor.position_in(bounds) else { return String::new() };
+        if p.y < RULER_HEIGHT {
+            return if p.x < AXIS_WIDTH { String::new() }
+                else if self.near_end(p.x) { "Drag to change the clip length".into() }
+                else { "Click to play the song from here · Drag the line at the end to change the length".into() };
+        }
+        if p.x < AXIS_WIDTH { return "Scroll moves the value range · Alt+scroll zooms it".into(); }
+        let modifiers = self.app.ui.modifiers;
+        if modifiers.command() && self.point_at(p, bounds).is_none() { return "Drag to select points".into(); }
+        match self.state().tool {
+            Tool::Draw => format!("Drag to paint a curve · {command}+drag to select · Alt ignores snapping"),
+            Tool::Line => format!("Drag to draw a ramp · {command}+drag to select · Alt ignores snapping"),
+            Tool::Edit if self.handle_at(p, bounds).is_some() => "Drag up or down to bend the curve".into(),
+            Tool::Edit if self.point_at(p, bounds).is_some() => "Drag to move · Double-click to change the curve · Right-click to delete".into(),
+            Tool::Edit if modifiers.alt() => "Drag up or down to bend the curve".into(),
+            Tool::Edit => format!("Click to add a point · Alt+drag to bend · {command}+drag to select"),
+        }
     }
 }

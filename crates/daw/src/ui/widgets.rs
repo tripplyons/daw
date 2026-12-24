@@ -271,6 +271,54 @@ pub struct Dropdown {
     pub key: String,
     pub choices: Vec<Choice>,
     pub width: f32,
+    /// The choice the arrow keys are on.
+    pub at: Option<usize>,
+}
+
+impl Dropdown {
+    pub fn new(key: String, choices: Vec<Choice>, width: f32) -> Self {
+        let at = choices.iter().position(|c| c.chosen);
+        Dropdown { key, choices, width, at }
+    }
+
+    /// Where a key moves to in the open list: up, down, either end, or the
+    /// next choice that starts with a letter.
+    fn step(&self, key: &rune::Key) -> Option<usize> {
+        let last = self.choices.len().checked_sub(1)?;
+        match key {
+            rune::Key::Down => Some(self.at.map_or(0, |at| (at + 1).min(last))),
+            rune::Key::Up => Some(self.at.map_or(last, |at| at.saturating_sub(1))),
+            rune::Key::Home => Some(0),
+            rune::Key::End => Some(last),
+            rune::Key::Text(typed) if !typed.trim().is_empty() => {
+                let typed = typed.to_lowercase();
+                let from = self.at.map_or(0, |at| at + 1);
+                (from..from + self.choices.len()).map(|i| i % self.choices.len())
+                    .find(|&i| self.choices[i].label.to_lowercase().starts_with(&typed))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Keys while a list is open. It takes them all, so typing to find a choice
+/// does not run a shortcut behind it.
+pub fn dropdown_key(app: &mut App, key: &rune::Key, tx: &mut Tx) -> bool {
+    let Some(open) = &mut app.ui.dropdown else { return false };
+    match key {
+        rune::Key::Escape => app.ui.dropdown = None,
+        rune::Key::Enter => {
+            let message = open.at.and_then(|at| open.choices.get(at)).map(|c| c.message.clone());
+            app.ui.dropdown = None;
+            if let Some(message) = message { send(app, tx, message); }
+        }
+        rune::Key::Command(_) => return false,
+        key => if let Some(at) = open.step(key) {
+            open.at = Some(at);
+            tx.scroll_into_view(format!("choice-{at}"));
+        }
+    }
+    true
 }
 
 /// A control that shows the current choice and opens a list of choices.
@@ -282,7 +330,7 @@ pub fn select_with(key: &str, current: Option<String>, placeholder: &str, choice
     let empty = current.is_none();
     let shown = current.unwrap_or_else(|| placeholder.to_string());
     let menu_width = if choices.iter().any(|c| c.detail.is_some()) { 260.0 } else { 120.0 };
-    let open = Dropdown { key: format!("select:{key}"), choices, width: width.max(menu_width) };
+    let open = Dropdown::new(format!("select:{key}"), choices, width.max(menu_width));
     let mut trigger = row().key(open.key.clone()).w(width).h(theme::CONTROL_HEIGHT).pl(9.0).pr(4.0).gap(4.0).center_y()
         .radius(theme::RADIUS).fill(C.raised).border(1.0, C.border)
         .child(text(shown).font(theme::LABEL).color(if empty { C.text_faint } else { C.text }).single_line().truncate().grow(1.0).shrink())
@@ -302,9 +350,10 @@ pub fn select_with(key: &str, current: Option<String>, placeholder: &str, choice
 pub fn dropdown_layer(app: &App) -> Option<El> {
     let open = app.ui.dropdown.as_ref()?;
     let mut list = col().p(4.0).gap(1.0);
-    for choice in &open.choices {
+    for (index, choice) in open.choices.iter().enumerate() {
         let message = choice.message.clone();
-        let mut item = row().h(26.0).px(8.0).gap(8.0).center_y().radius(theme::RADIUS - 2.0)
+        let mut item = row().key(format!("choice-{index}")).h(26.0).px(8.0).gap(8.0).center_y().radius(theme::RADIUS - 2.0)
+            .fill(if open.at == Some(index) { C.hover } else { Color::TRANSPARENT })
             .child(el().w(14.0).child_if(choice.chosen, || icon(&super::icons::CHECK, 12.0).color(C.accent)))
             .child(text(choice.label.clone()).font(theme::BODY).color(C.text).single_line().truncate().grow(1.0).shrink())
             .hover(C.hover)
@@ -350,6 +399,7 @@ pub fn field(app: &App, key: &'static str, value: &str, placeholder: &str, on_ch
     let focused = edit.focused;
     let mut input = text_input(&edit, theme::BODY)
         .key(key)
+        .label(if key == "tempo" { "Tempo" } else { placeholder })
         .single_line()
         .placeholder(placeholder, C.text_faint)
         .caret(C.accent, C.accent.alpha(0.3))
@@ -369,12 +419,100 @@ pub fn field(app: &App, key: &'static str, value: &str, placeholder: &str, on_ch
         .child(input)
 }
 
+/// A slider or fader being dragged: where its knob is, and the pointer.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Slide {
+    at: f32,
+    pointer: f32,
+}
+
+/// The knob's new place for a drag along a slider, or `None` when it stays.
+/// Grabbing the knob moves it from where it is; a press elsewhere brings it
+/// there first. Shift moves it a fifth as far, for fine changes.
+fn slide(app: &mut App, d: &Drag, tx: &Tx, pointer: f32, knob: f32, grab: f32) -> Option<f32> {
+    if d.phase == Phase::Down {
+        super::touch(app);
+        let held = (pointer - knob).abs() <= grab;
+        app.ui.slide = Some(Slide { at: if held { knob } else { pointer }, pointer });
+        return (!held).then_some(pointer);
+    }
+    let slide = app.ui.slide.as_mut()?;
+    let step = (pointer - slide.pointer) * if tx.mods().shift { 0.2 } else { 1.0 };
+    *slide = Slide { at: slide.at + step, pointer };
+    (step != 0.0).then_some(slide.at)
+}
+
+/// End a slider drag, putting the value back if Escape ended it.
+fn slide_end(app: &mut App, d: &Drag, tx: &mut Tx) {
+    if app.ui.slide.take().is_none() { return; }
+    send(app, tx, if d.cancelled() { Message::CancelEdit } else { Message::EndEdit });
+}
+
+/// A slider being scrolled. Events come faster than views, so it keeps the
+/// value itself, before rounding to the slider's steps.
+#[derive(Debug, Clone, Copy)]
+pub struct Nudge {
+    /// The value the slider was built with, and the one it was sent.
+    from: f32,
+    sent: f32,
+    at: f32,
+    last: std::time::Instant,
+}
+
+impl Nudge {
+    /// Whether the wheel has been still long enough for its edit to end.
+    pub fn rested(&self) -> bool {
+        self.last.elapsed() >= std::time::Duration::from_millis(400)
+    }
+
+    /// Move by wheel notches: a hundredth of the range each, or one step of
+    /// a slider with fewer.
+    fn moved(last: Option<Nudge>, value: f32, notches: f32, range: (f32, f32), steps: u32) -> Nudge {
+        let span = range.1 - range.0;
+        let same = |v: f32| (v - value).abs() <= span * 1e-4;
+        let at = last.filter(|n| !n.rested() && (same(n.from) || same(n.sent))).map_or(value, |n| n.at);
+        let unit = if steps > 0 { (1.0 / steps as f32).max(0.01) } else { 0.01 };
+        let at = (at + notches * unit * span).clamp(range.0, range.1);
+        Nudge { from: value, sent: stepped(at, range, steps), at, last: std::time::Instant::now() }
+    }
+}
+
+/// The nearest of a slider's steps; 0 steps is a smooth one.
+fn stepped(value: f32, (lo, hi): (f32, f32), steps: u32) -> f32 {
+    if steps == 0 { return value; }
+    lo + ((value - lo) / (hi - lo) * steps as f32).round() / steps as f32 * (hi - lo)
+}
+
+/// End the edit that scrolling over a slider left open.
+pub fn end_nudge(app: &mut App) {
+    if app.ui.nudge.take().is_some() { let _ = app.update(Message::EndEdit); }
+}
+
+/// Alt+scroll over a slider moves it; a whole swipe is one undo step. Plain
+/// scrolling still goes to the list the slider is in.
+fn nudge(value: f32, range: (f32, f32), steps: u32, change: std::rc::Rc<dyn Fn(f32) -> Message>) -> impl Fn(&mut App, rune::WheelEvent, &mut Tx) -> bool + 'static {
+    move |app, w, tx| {
+        if !w.mods.alt { return false; }
+        if app.ui.gesturing() { return true; }
+        let notches = if w.dy.abs() >= w.dx.abs() { w.dy } else { w.dx } / 20.0;
+        let next = Nudge::moved(app.ui.nudge, value, notches, range, steps);
+        app.ui.nudge = Some(next);
+        if next.sent != value { send(app, tx, change(next.sent)); }
+        true
+    }
+}
+
+/// What every slider's tooltip ends with.
+const SLIDER_HELP: &str = "Shift+drag for fine steps; Alt+scroll to nudge";
+
 /// A horizontal slider. `on_change` gets the new value while dragging;
 /// releasing ends the edit, and a double click resets to `default`.
 pub struct Slider {
     pub value: f32,
     pub range: (f32, f32),
     pub default: Option<f32>,
+    /// Even steps the value keeps to; 0 for none.
+    pub steps: u32,
     /// Fill from the middle, for pan.
     pub bipolar: bool,
     pub width: Option<f32>,
@@ -385,11 +523,16 @@ pub struct Slider {
 
 impl Slider {
     pub fn new(value: f32, range: (f32, f32)) -> Self {
-        Slider { value, range, default: None, bipolar: false, width: None, color: C.text_dim, help: None, on_secondary: None }
+        Slider { value, range, default: None, steps: 0, bipolar: false, width: None, color: C.text_dim, help: None, on_secondary: None }
     }
 
     pub fn default(mut self, value: f32) -> Self {
         self.default = Some(value);
+        self
+    }
+
+    pub fn steps(mut self, steps: u32) -> Self {
+        self.steps = steps;
         self
     }
 
@@ -420,6 +563,7 @@ impl Slider {
 
     pub fn build(self, on_change: impl Fn(f32) -> Message + 'static) -> El {
         let (lo, hi) = self.range;
+        let steps = self.steps;
         let t = ((self.value - lo) / (hi - lo)).clamp(0.0, 1.0);
         let width = self.width.unwrap_or(120.0);
         let inner = width - 10.0;
@@ -427,17 +571,16 @@ impl Slider {
         let track = el().absolute(5.0, 7.0).size(inner, 4.0).radius(2.0).fill(C.well)
             .child(el().absolute(inner * from, 0.0).size((inner * (to - from)).max(0.0), 4.0).radius(2.0).fill(self.color));
         let knob = el().absolute(inner * t, 3.0).size(12.0, 12.0).radius(6.0).fill(C.text).shadow(1.0, 3.0, C.shadow);
-        let change = std::rc::Rc::new(on_change);
+        let change: std::rc::Rc<dyn Fn(f32) -> Message> = std::rc::Rc::new(on_change);
         let drag_change = change.clone();
         let mut slider = el().w(width).h(18.0).cursor(Cursor::Pointer).child(track).child(knob)
             .on_drag(move |app: &mut App, d: &mut Drag, tx: &mut Tx| {
-                let value = lo + ((d.x - 5.0) / inner).clamp(0.0, 1.0) * (hi - lo);
-                if d.phase != Phase::Up {
-                    send(app, tx, drag_change(value));
-                } else {
-                    send(app, tx, Message::EndEdit);
+                if d.phase == Phase::Up { return slide_end(app, d, tx); }
+                if let Some(x) = slide(app, d, tx, d.x, inner * t + 5.0, 8.0) {
+                    send(app, tx, drag_change(stepped(lo + ((x - 5.0) / inner).clamp(0.0, 1.0) * (hi - lo), (lo, hi), steps)));
                 }
-            });
+            })
+            .on_wheel(nudge(self.value, self.range, steps, change.clone()));
         if let Some(default) = self.default {
             slider = slider.on_double_press_tx(move |app: &mut App, tx: &mut Tx| {
                 send(app, tx, change(default));
@@ -448,20 +591,20 @@ impl Slider {
             slider = slider.on_secondary_press(move |app: &mut App, _, tx: &mut Tx| send(app, tx, message.clone()));
         }
         if let Some(help) = self.help {
-            slider = slider.help(help);
+            slider = slider.help(format!("{help}\n{SLIDER_HELP}"));
         }
         slider.role("slider")
     }
 }
 
 /// A vertical fader for mixer strips.
-pub fn fader(value: f32, range: (f32, f32), default: f32, height: f32, on_change: impl Fn(f32) -> Message + 'static) -> El {
+pub fn fader(value: f32, range: (f32, f32), default: f32, height: f32, help: &str, on_change: impl Fn(f32) -> Message + 'static) -> El {
     let (lo, hi) = range;
     let t = ((value - lo) / (hi - lo)).clamp(0.0, 1.0);
     let travel = (height - 14.0).max(1.0);
     let y = travel * (1.0 - t);
     let unity = travel * (1.0 - ((default - lo) / (hi - lo)).clamp(0.0, 1.0));
-    let change = std::rc::Rc::new(on_change);
+    let change: std::rc::Rc<dyn Fn(f32) -> Message> = std::rc::Rc::new(on_change);
     let drag_change = change.clone();
     el().w(22.0).h(height).cursor(Cursor::ResizeRow)
         .child(el().absolute(9.5, 7.0).size(3.0, travel).radius(1.5).fill(theme::BG))
@@ -470,13 +613,13 @@ pub fn fader(value: f32, range: (f32, f32), default: f32, height: f32, on_change
         .child(el().absolute(1.0, y).size(20.0, 14.0).radius(4.0).fill(C.text).shadow(1.0, 4.0, C.shadow)
             .child(el().absolute(4.0, 6.5).size(12.0, 1.0).fill(C.raised)))
         .on_drag(move |app: &mut App, d: &mut Drag, tx: &mut Tx| {
-            if d.phase == Phase::Up {
-                send(app, tx, Message::EndEdit);
-                return;
+            if d.phase == Phase::Up { return slide_end(app, d, tx); }
+            if let Some(at) = slide(app, d, tx, d.y, y + 7.0, 9.0) {
+                send(app, tx, drag_change(lo + (1.0 - ((at - 7.0) / travel).clamp(0.0, 1.0)) * (hi - lo)));
             }
-            let value = lo + (1.0 - ((d.y - 7.0) / travel).clamp(0.0, 1.0)) * (hi - lo);
-            send(app, tx, drag_change(value));
         })
+        .on_wheel(nudge(value, range, 0, change.clone()))
+        .help(format!("{help}\n{SLIDER_HELP}"))
         .on_double_press_tx(move |app: &mut App, tx: &mut Tx| {
             send(app, tx, change(default));
             send(app, tx, Message::EndEdit);
@@ -514,5 +657,24 @@ impl ElExt for El {
 
     fn p(self, p: f32) -> El {
         self.padding(p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrolling_a_slider_moves_a_step_each_notch_and_adds_up_small_moves() {
+        let range = (0.0, 1.0);
+        assert_eq!(Nudge::moved(None, 0.25, 1.0, range, 4).sent, 0.5, "a notch is a whole step");
+        // A trackpad: ten tenths, with the value only shown now and then.
+        let mut last = None;
+        for _ in 0..10 { last = Some(Nudge::moved(last, 0.25, 0.1, range, 4)); }
+        assert_eq!(last.unwrap().sent, 0.5);
+        let smooth = Nudge::moved(None, 0.5, 2.0, (0.0, 2.0), 0);
+        assert!((smooth.sent - 0.54).abs() < 1e-6);
+        // A value changed elsewhere starts over.
+        assert!((Nudge::moved(Some(smooth), 1.5, 1.0, (0.0, 2.0), 0).sent - 1.52).abs() < 1e-6);
     }
 }

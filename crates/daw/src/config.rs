@@ -17,10 +17,14 @@ pub struct Config {
     pub midi_input: Option<String>,
     /// Percentage of the default interface size.
     pub ui_scale: u16,
+    /// Show the line at the bottom of the window that says what the mouse does.
+    pub hints: bool,
+    /// Scroll the playlist, piano roll, and automation editor with the playhead.
+    pub follow_playhead: bool,
 }
 
 impl Default for Config {
-    fn default() -> Self { Self { keymap_version: 1, keys: BTreeMap::new(), autosave_minutes: 2, midi_input: None, ui_scale: 100 } }
+    fn default() -> Self { Self { keymap_version: 1, keys: BTreeMap::new(), autosave_minutes: 2, midi_input: None, ui_scale: 100, hints: true, follow_playhead: true } }
 }
 
 impl Config {

@@ -145,6 +145,7 @@ impl App {
         match job.kind {
             Kind::Save(path) if manual => {
                 if self.revision == job.revision { self.dirty = false; }
+                self.saved_during_drag();
                 self.backup_key = crate::project_files::backup_key(&self.project.name, &path);
                 self.set_status(format!("saved {}{}", path.display(), if self.dirty { "; newer changes remain unsaved" } else { "" }));
                 if continuing && let Some(next) = self.pending.take()

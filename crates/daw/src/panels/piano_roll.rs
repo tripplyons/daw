@@ -7,8 +7,9 @@
 //! selection, and Alt bypasses snapping. Clicking a key plays it and
 //! selects the notes at that pitch; dragging along the keys selects a range.
 //! Clicking in the ruler sets where pattern playback starts; dragging the
-//! handle at the pattern end changes the length. Alt+Shift+scroll over a
-//! note changes its velocity; other scrolling follows `timeline::Wheel`.
+//! handle at the pattern end changes the length. Dragging across the
+//! velocity lane paints velocities. Alt+Shift+scroll over a note changes its
+//! velocity; other scrolling follows `timeline::Wheel`.
 
 use daw_engine::song::{PlayMode, channel_node};
 use daw_model::time::{Grid, Ticks};
@@ -23,6 +24,7 @@ use crate::ui::{canvas, icons, widgets::{self, Btn, Choice}};
 
 mod roll;
 use roll::Roll;
+pub use roll::KEYS_WIDTH;
 
 const MIN_KEY_HEIGHT: f32 = 6.0;
 const MAX_KEY_HEIGHT: f32 = 40.0;
@@ -88,6 +90,12 @@ impl State {
 pub enum Message {
     View(TimeView),
     ScrollKeys(i32),
+    /// Start the view at a tick, a number of keys below the highest, or both.
+    Show { scroll: Option<f64>, top: Option<f64> },
+    /// Zoom and scroll so the whole pattern fits, with its notes in the middle.
+    Fit,
+    /// Escape during a drag: put the notes back.
+    Cancel,
     /// Alt+scroll: key height, keeping the key under `y` in place.
     ZoomKeys { steps: f32, y: f32 },
     Add { start: Ticks, key: u8 },
@@ -106,8 +114,10 @@ pub enum Message {
     KeysReleased,
     Velocity(usize, f32),
     /// Set the velocity of this channel's notes that sound at `tick`; a
-    /// drag across the velocity lane is one undo step.
-    PaintVelocity { tick: f64, value: f32 },
+    /// drag across the velocity lane is one undo step. `from` is where the
+    /// drag was before, so a quick one paints the notes it jumped over.
+    /// Where selected and other notes overlap, only the selected ones change.
+    PaintVelocity { from: Option<(f64, f32)>, tick: f64, value: f32 },
     Grid(Grid),
     Length(Ticks),
     Channel(ChannelId),
@@ -187,7 +197,7 @@ fn sort(app: &mut App) {
 fn copy_dragged(app: &mut App) {
     app.piano_roll.duplicate = false;
     let originals = std::mem::take(&mut app.piano_roll.originals);
-    if !app.piano_roll.drag_changed { app.checkpoint(); }
+    if !app.piano_roll.drag_changed { app.checkpoint_drag(); }
     app.piano_roll.drag_changed = true;
     let Some(notes) = notes_mut(app) else { return };
     let first = notes.len();
@@ -213,8 +223,22 @@ pub fn update(app: &mut App, message: Message) {
             roll.top_key = (key + rows / roll.key_height).round().clamp(0.0, 127.0) as i32;
         }
         Message::ScrollKeys(keys) => {
-            let visible = 24;
-            app.piano_roll.top_key = (app.piano_roll.top_key + keys).clamp(visible, 127);
+            let rows = roll::rows(app).unwrap_or(24.0).floor() as i32;
+            app.piano_roll.top_key = (app.piano_roll.top_key + keys).clamp((rows - 1).clamp(0, 127), 127);
+        }
+        Message::Show { scroll, top } => {
+            if let Some(scroll) = scroll { app.piano_roll.time.scroll = scroll.max(0.0); }
+            if let Some(top) = top { app.piano_roll.top_key = (127.0 - top).round().clamp(0.0, 127.0) as i32; }
+        }
+        Message::Fit => roll::fit(app),
+        Message::Cancel => {
+            stop_preview(app);
+            if app.piano_roll.drag_changed {
+                // Undo forgets the selection; notes that only moved keep theirs.
+                let (selected, count) = (app.piano_roll.selected.clone(), notes(app).len());
+                if app.revert_edit() && notes(app).len() == count { app.piano_roll.selected = selected; }
+            }
+            app.piano_roll.cancel_drag();
         }
         Message::PatternEnd(tick) => {
             let bar = app.project.signature.ticks_per_bar();
@@ -241,7 +265,7 @@ pub fn update(app: &mut App, message: Message) {
                 app.set_status("select a channel first");
                 return;
             }
-            app.checkpoint();
+            app.checkpoint_drag();
             let length = app.piano_roll.length;
             let Some(notes) = notes_mut(app) else { return };
             notes.push(Note { start, length, key, velocity: 0.8 });
@@ -282,6 +306,12 @@ pub fn update(app: &mut App, message: Message) {
             if app.piano_roll.duplicate && (delta != 0 || keys != 0) {
                 copy_dragged(app);
             }
+            // At the pattern start or the last key the whole group stops, so
+            // the notes keep their distances.
+            let group = app.piano_roll.originals.iter().map(|(_, n)| n);
+            let shift = delta.max(-(group.clone().map(|n| n.start).min().unwrap_or(0) as i64));
+            let (low, high) = group.fold((127, 0), |(low, high), n| (low.min(i32::from(n.key)), high.max(i32::from(n.key))));
+            let keys = if low <= high { keys.clamp(-low, 127 - high) } else { keys };
             // The held preview follows the grabbed note to its new pitch.
             if let Some(grabbed) = app.piano_roll.grabbed_key {
                 let key = (i32::from(grabbed) + keys).clamp(0, 127) as u8;
@@ -302,14 +332,14 @@ pub fn update(app: &mut App, message: Message) {
                         note.length = (end - start) as Ticks;
                     }
                     None => {
-                        note.start = (original.start as i64 + delta).max(0) as Ticks;
-                        note.key = (i32::from(original.key) + keys).clamp(0, 127) as u8;
+                        note.start = (original.start as i64 + shift) as Ticks;
+                        note.key = (i32::from(original.key) + keys) as u8;
                     }
                 }
                 if notes(app).get(index).is_some_and(|old| *old != note) { changed.push((index, note)); }
             }
             if changed.is_empty() { return; }
-            if !app.piano_roll.drag_changed { app.checkpoint(); }
+            if !app.piano_roll.drag_changed { app.checkpoint_drag(); }
             app.piano_roll.drag_changed = true;
             if resizing.is_some() { app.piano_roll.length = changed.last().unwrap().1.length; }
             if let Some(notes) = notes_mut(app) {
@@ -376,14 +406,26 @@ pub fn update(app: &mut App, message: Message) {
             }
             app.edited();
         }
-        Message::PaintVelocity { tick, value } => {
-            let hit = |n: &Note| (n.start as f64) <= tick && tick < n.end() as f64;
-            if !notes(app).iter().any(|n| hit(n) && n.velocity != value) { return; }
+        Message::PaintVelocity { from, tick, value } => {
+            let selected: Vec<(f64, f64)> = app.piano_roll.selected.iter().filter_map(|&i| notes(app).get(i))
+                .map(|n| (n.start as f64, n.end() as f64)).collect();
+            let paint = |(index, note): (usize, &Note)| -> Option<(usize, f32)> {
+                let (start, end) = (note.start as f64, note.end() as f64);
+                let new = match from {
+                    _ if start <= tick && tick < end => value,
+                    Some((past, old)) if past != tick && (past.min(tick)..past.max(tick)).contains(&start) =>
+                        old + (value - old) * ((start - past) / (tick - past)) as f32,
+                    _ => return None,
+                };
+                let covered = selected.iter().any(|&(a, b)| a <= start && start < b || a <= tick && tick < b && start <= tick && tick < end);
+                let free = !covered || app.piano_roll.selected.contains(&index);
+                (free && note.velocity != new).then_some((index, new))
+            };
+            let changed: Vec<(usize, f32)> = notes(app).iter().enumerate().filter_map(paint).collect();
+            if changed.is_empty() { return; }
             app.begin_edit();
             if let Some(notes) = notes_mut(app) {
-                for note in notes.iter_mut().filter(|n| hit(n)) {
-                    note.velocity = value;
-                }
+                for (index, velocity) in changed { notes[index].velocity = velocity; }
             }
             app.set_status(format!("velocity {:.0}%", value * 100.0));
             app.edited();
@@ -524,6 +566,7 @@ pub fn ghosts_toggle(app: &App) -> El {
 
 pub fn toolbar(app: &App) -> El {
     super::bar(vec![
+        super::help(super::tool("Fit", Message::Fit.into()), "Zoom to show the whole pattern"),
         instrument_picker(app, "roll-tools-instrument", 150.0),
         length_picker(app, "roll-tools-length"),
         ghosts_toggle(app),

@@ -19,10 +19,12 @@ use crate::panels::timeline::{self, Clicks, RULER_HEIGHT, Wheel};
 use crate::processing::PEAK_FRAMES;
 use crate::theme;
 
-pub(super) const HEADER_WIDTH: f32 = 84.0;
+pub const HEADER_WIDTH: f32 = 84.0;
 const EDGE: f32 = 5.0;
 /// Left part of a track header that toggles mute.
 const MUTE_WIDTH: f32 = 16.0;
+/// Height of the bottom part of the ruler that moves and resizes the loop.
+const LOOP_STRIP: f32 = 9.0;
 
 #[cfg(test)]
 mod tests {
@@ -141,8 +143,15 @@ pub(super) struct Arrangement<'a> {
 #[derive(Debug, Clone, Copy)]
 enum Drag {
     Track { from: usize, start_y: f32 },
+    /// Muting or unmuting the tracks whose dots the pointer passes.
+    Mute { mute: bool },
     Clips { tick: f64, track: i32 },
-    Box { from: Point, to: Point, additive: bool },
+    /// From a tick and a row, so the corner stays put while the view scrolls.
+    Box { from: (f64, f32), to: Point, additive: bool },
+    /// An end of the loop, while the other one at `fixed` stays.
+    LoopEdge { fixed: f64, from: f64, to: f64 },
+    /// The whole loop.
+    LoopMove { from: f64, to: f64 },
     /// A press in the ruler: a click seeks to `from` on release, and a drag
     /// sets the loop from `from` to `to`.
     Ruler { from: f64, to: f64 },
@@ -165,7 +174,46 @@ impl Arrangement<'_> {
     }
 
     fn track_y(&self, track: usize) -> f32 {
-        RULER_HEIGHT + (track as f32 - self.state().top_track as f32) * self.state().track_height
+        self.row_y(track as f32)
+    }
+
+    /// A height as tracks from the top of the song, and back.
+    fn row_at(&self, y: f32) -> f32 {
+        self.state().top_track as f32 + (y - RULER_HEIGHT) / self.state().track_height
+    }
+
+    fn row_y(&self, row: f32) -> f32 {
+        RULER_HEIGHT + (row - self.state().top_track as f32) * self.state().track_height
+    }
+
+    /// Where a file dropped at `p` starts, and its track.
+    pub(super) fn drop_at(&self, p: Point, modifiers: Modifiers) -> (Ticks, usize) {
+        (self.placement(self.tick_at(p.x.max(HEADER_WIDTH)), modifiers), self.track_at(p.y).max(0) as usize)
+    }
+
+    /// The part of the loop under a point in the ruler: an end, or its strip.
+    fn loop_at(&self, p: Point) -> Option<Option<Edge>> {
+        let (a, b) = self.app.project.playlist.loop_range?;
+        let x = |tick: Ticks| HEADER_WIDTH + self.state().time.x(tick as f64);
+        if p.x < HEADER_WIDTH || !(RULER_HEIGHT - LOOP_STRIP..RULER_HEIGHT).contains(&p.y) { return None; }
+        if (p.x - x(b)).abs() <= EDGE { return Some(Some(Edge::End)); }
+        if (p.x - x(a)).abs() <= EDGE { return Some(Some(Edge::Start)); }
+        (x(a)..x(b)).contains(&p.x).then_some(None)
+    }
+
+    /// The loop as the drag in progress leaves it.
+    fn dragged_loop(&self, drag: Option<Drag>) -> Option<(f64, f64)> {
+        match drag? {
+            Drag::Ruler { from, to } if self.is_loop(from, to) => Some((from.min(to), from.max(to))),
+            Drag::LoopEdge { fixed, from, to } if self.is_loop(from, to) && self.is_loop(fixed, to) => Some((fixed.min(to), fixed.max(to))),
+            Drag::LoopMove { from, to } if self.is_loop(from, to) => {
+                let (a, b) = self.app.project.playlist.loop_range?;
+                let project = &self.app.project;
+                let by = timeline::snap_delta(to - from, project.grid, project.signature, false).max(-(a as i64)) as f64;
+                Some((a as f64 + by, b as f64 + by))
+            }
+            _ => None,
+        }
     }
 
     /// A drop on a row takes its position. Use the same target for the
@@ -448,12 +496,17 @@ impl canvas::Program for Arrangement<'_> {
                     }
                     return match button {
                         Button::Left => {
-                            state.drag = Some(Drag::Ruler { from: tick, to: tick });
+                            let range = self.app.project.playlist.loop_range.map(|(a, b)| (a as f64, b as f64));
+                            state.drag = Some(match (self.loop_at(p), range) {
+                                (Some(Some(Edge::Start)), Some((_, b))) => Drag::LoopEdge { fixed: b, from: tick, to: tick },
+                                (Some(Some(Edge::End)), Some((a, _))) => Drag::LoopEdge { fixed: a, from: tick, to: tick },
+                                (Some(None), _) => Drag::LoopMove { from: tick, to: tick },
+                                _ => Drag::Ruler { from: tick, to: tick },
+                            });
                             Some(canvas::Action::request_redraw().and_capture())
                         }
                         Button::Right if self.app.project.playlist.loop_range.is_some() => publish(Message::Loop(None)),
                         Button::Right => Some(canvas::Action::capture()),
-                        _ => None,
                     };
                 }
                 let track = self.track_at(p.y).max(0);
@@ -467,7 +520,13 @@ impl canvas::Program for Arrangement<'_> {
                         return Some(canvas::Action::publish(open).and_capture());
                     }
                     if *button != Button::Left { return None; }
-                    if p.x < MUTE_WIDTH { return publish(Message::Mute(track)); }
+                    if p.x < MUTE_WIDTH {
+                        state.drag = Some(Drag::Mute { mute: !self.app.project.playlist.tracks[track].mute });
+                        return publish(Message::Mute(track));
+                    }
+                    if state.clicks.press(p) {
+                        return Some(canvas::Action::publish(menu::Message::OpenRename(menu::Item::Track(track))).and_capture());
+                    }
                     state.drag = Some(Drag::Track { from: track, start_y: p.y });
                     return publish(Message::SelectTrack(track));
                 }
@@ -481,7 +540,7 @@ impl canvas::Program for Arrangement<'_> {
                         publish(Message::Begin { id, edge, pick: Pick::from_modifiers(modifiers, edge.is_some()) })
                     }
                     (Button::Left, None) if timeline::box_select(modifiers) => {
-                        state.drag = Some(Drag::Box { from: p, to: p, additive: modifiers.shift() });
+                        state.drag = Some(Drag::Box { from: (tick, self.row_at(p.y)), to: p, additive: modifiers.shift() });
                         Some(canvas::Action::request_redraw().and_capture())
                     }
                     (Button::Left, None) => {
@@ -495,7 +554,6 @@ impl canvas::Program for Arrangement<'_> {
                         Some(canvas::Action::publish(open).and_capture())
                     }
                     (Button::Right, None) => Some(canvas::Action::capture()),
-                    _ => None,
                 }
             }
             canvas::Event::Mouse(MouseEvent::CursorMoved { .. }) => {
@@ -503,6 +561,11 @@ impl canvas::Program for Arrangement<'_> {
                 let tick = self.tick_at(p.x);
                 match state.drag.as_mut()? {
                     Drag::Track { .. } => Some(canvas::Action::request_redraw()),
+                    Drag::Mute { mute } => {
+                        let track = usize::try_from(self.track_at(p.y)).ok()?;
+                        self.app.project.playlist.tracks.get(track).filter(|t| t.mute != *mute)?;
+                        publish(Message::Mute(track))
+                    }
                     Drag::Clips { tick: origin, track } => publish(Message::Drag {
                         ticks: tick - *origin,
                         tracks: self.track_at(p.y) - *track,
@@ -512,7 +575,7 @@ impl canvas::Program for Arrangement<'_> {
                         *to = p;
                         Some(canvas::Action::request_redraw())
                     }
-                    Drag::Ruler { to, .. } => {
+                    Drag::Ruler { to, .. } | Drag::LoopEdge { to, .. } | Drag::LoopMove { to, .. } => {
                         *to = tick;
                         Some(canvas::Action::request_redraw())
                     }
@@ -521,16 +584,29 @@ impl canvas::Program for Arrangement<'_> {
             canvas::Event::Mouse(MouseEvent::ButtonReleased(_)) => match state.drag.take()? {
                 Drag::Track { from, start_y } => {
                     let to = self.track_drop(from, start_y, bounds, cursor)?;
+                    state.clicks = Clicks::default();
                     publish(Message::MoveTrack { from, to })
                 }
+                Drag::Mute { .. } => Some(canvas::Action::capture()),
                 Drag::Clips { .. } => publish(Message::End),
                 Drag::Box { from, to, additive } => publish(Message::BoxSelect {
-                    from: (self.tick_at(from.x), self.track_at(from.y).max(0) as usize),
+                    from: (from.0, from.1.max(0.0) as usize),
                     to: (self.tick_at(to.x), self.track_at(to.y).max(0) as usize),
                     additive,
                 }),
-                Drag::Ruler { from, to } if self.is_loop(from, to) => publish(Message::Loop(Some((from, to)))),
-                Drag::Ruler { from, .. } => publish(Message::Seek(from)),
+                drag @ (Drag::Ruler { from, to } | Drag::LoopEdge { from, to, .. } | Drag::LoopMove { from, to }) => {
+                    match self.dragged_loop(Some(drag)) {
+                        Some(range) => publish(Message::Loop(Some(range))),
+                        // A click seeks, on the loop's strip too.
+                        None if !self.is_loop(from, to) => publish(Message::Seek(from)),
+                        None => Some(canvas::Action::request_redraw()),
+                    }
+                }
+            },
+            canvas::Event::Mouse(MouseEvent::Cancelled) => match state.drag.take()? {
+                Drag::Clips { .. } => publish(Message::Cancel),
+                Drag::Mute { .. } => Some(canvas::Action::publish(AppMessage::CancelEdit)),
+                _ => Some(canvas::Action::request_redraw()),
             },
             canvas::Event::Mouse(MouseEvent::WheelScrolled { delta }) => {
                 let p = cursor.position_in(bounds)?;
@@ -578,15 +654,17 @@ impl canvas::Program for Arrangement<'_> {
             self.draw_take(frame, take);
         }
 
-        if state.drag.is_none() && let Some(p) = cursor.position_in(bounds) {
+        if let Some(("playlist", p)) = app.ui.drop {
+            let (start, track) = self.drop_at(p, app.ui.modifiers);
+            let at = Point::new(HEADER_WIDTH + playlist.time.x(start as f64), self.track_y(track) + 1.0);
+            timeline::preview(frame, at, Size::new((size.width - at.x).clamp(2.0, 120.0), th - 2.0), theme::ACCENT);
+            frame.fill_rectangle(at, Size::new(2.0, th - 2.0), theme::ACCENT);
+        } else if state.drag.is_none() && let Some(p) = cursor.position_in(bounds) {
             self.draw_placement(frame, p);
         }
 
         if let Some(Drag::Box { from, to, .. }) = state.drag {
-            let top_left = Point::new(from.x.min(to.x), from.y.min(to.y));
-            let box_size = Size::new((from.x - to.x).abs(), (from.y - to.y).abs());
-            frame.fill_rectangle(top_left, box_size, Color { a: 0.08, ..theme::BRIGHT });
-            frame.stroke_rectangle(top_left, box_size, Stroke::default().with_color(theme::TEXT_DIM).with_width(1.0));
+            timeline::draw_box(frame, Point::new(HEADER_WIDTH + playlist.time.x(from.0), self.row_y(from.1)), to);
         }
 
         // Track headers.
@@ -621,21 +699,26 @@ impl canvas::Program for Arrangement<'_> {
         }
 
         timeline::draw_ruler(frame, playlist.time, HEADER_WIDTH, area.width, app.project.signature);
-        let loop_range = match state.drag {
-            Some(Drag::Ruler { from, to }) if self.is_loop(from, to) => Some((from.min(to), from.max(to))),
-            _ => app.project.playlist.loop_range.map(|(a, b)| (a as f64, b as f64)),
-        };
+        let loop_range = self.dragged_loop(state.drag)
+            .or(app.project.playlist.loop_range.map(|(a, b)| (a as f64, b as f64)));
         if let Some((a, b)) = loop_range {
             let x0 = HEADER_WIDTH + playlist.time.x(a).max(0.0);
             let x1 = HEADER_WIDTH + playlist.time.x(b);
             if x1 > x0 {
-                frame.fill_rectangle(Point::new(x0, RULER_HEIGHT - 4.0), Size::new(x1 - x0, 4.0), theme::FILL);
+                // Lit while the pointer is on the strip that moves it.
+                let lit = matches!(state.drag, Some(Drag::LoopEdge { .. } | Drag::LoopMove { .. }))
+                    || state.drag.is_none() && cursor.position_in(bounds).is_some_and(|p| self.loop_at(p).is_some());
+                frame.fill_rectangle(Point::new(x0, 0.0), Size::new(x1 - x0, RULER_HEIGHT - 1.0), theme::BRIGHT.alpha(0.07));
+                frame.fill_rectangle(Point::new(x0, RULER_HEIGHT - 5.0), Size::new(x1 - x0, 5.0), if lit { theme::TEXT_DIM } else { theme::FILL });
+                for x in [x0, x1 - 2.0] {
+                    frame.fill_rectangle(Point::new(x, RULER_HEIGHT - LOOP_STRIP), Size::new(2.0, LOOP_STRIP), theme::TEXT_DIM);
+                }
             }
         }
         frame.fill_rectangle(Point::ORIGIN, Size::new(HEADER_WIDTH, RULER_HEIGHT), theme::HEADER);
         // While dragging in the ruler, the marker follows the pointer.
         let seeking = match state.drag {
-            Some(Drag::Ruler { from, to }) if !self.is_loop(from, to) => Some(self.marker_tick(from) as f64),
+            Some(Drag::Ruler { from, to } | Drag::LoopEdge { from, to, .. } | Drag::LoopMove { from, to }) if !self.is_loop(from, to) => Some(self.marker_tick(from) as f64),
             _ => None,
         };
         if let Some(tick) = seeking {
@@ -655,13 +738,88 @@ impl canvas::Program for Arrangement<'_> {
     fn mouse_interaction(&self, state: &CanvasState, bounds: Rectangle, cursor: mouse::Cursor) -> mouse::Interaction {
         let Some(p) = cursor.position_in(bounds) else { return mouse::Interaction::default() };
         match (state.drag, self.hit(p)) {
-            (Some(Drag::Clips { .. } | Drag::Track { .. }), _) => mouse::Interaction::Grabbing,
+            (Some(Drag::Clips { .. } | Drag::Track { .. } | Drag::LoopMove { .. }), _) => mouse::Interaction::Grabbing,
+            (Some(Drag::LoopEdge { .. }), _) => mouse::Interaction::ResizingHorizontally,
+            _ if p.y < RULER_HEIGHT && let Some(part) = self.loop_at(p) => {
+                if part.is_some() { mouse::Interaction::ResizingHorizontally } else { mouse::Interaction::Grab }
+            }
             _ if (MUTE_WIDTH..HEADER_WIDTH).contains(&p.x) && p.y >= RULER_HEIGHT
                 && (self.track_at(p.y) as usize) < self.app.project.playlist.tracks.len() => mouse::Interaction::Grab,
             (_, Some((_, Some(_)))) => mouse::Interaction::ResizingHorizontally,
             (_, Some(_)) => mouse::Interaction::Grab,
             _ if p.x < HEADER_WIDTH || p.y < RULER_HEIGHT => mouse::Interaction::Pointer,
             _ => mouse::Interaction::Crosshair,
+        }
+    }
+
+    fn axes(&self, bounds: Rectangle) -> [canvas::Axis; 2] {
+        let (playlist, project) = (self.state(), &self.app.project);
+        let (width, height) = (bounds.width - HEADER_WIDTH, bounds.height - RULER_HEIGHT);
+        // Some room past the end, to add to the song.
+        let song = project.song_length() + project.signature.ticks_per_bar() * 4;
+        [
+            canvas::Axis::new(playlist.time.scroll, playlist.time.ticks(width.max(1.0)), song as f64, HEADER_WIDTH, width, false),
+            canvas::Axis::new(playlist.top_track as f64, f64::from((height / playlist.track_height).max(1.0)), (project.playlist.tracks.len() + 2) as f64, RULER_HEIGHT, height, true),
+        ]
+    }
+
+    fn show(&self, x: Option<f64>, y: Option<f64>) -> AppMessage {
+        Message::Show { scroll: x, top: y }.into()
+    }
+
+    fn zoom(&self, steps: [f32; 2], at: Point, _: Rectangle) -> AppMessage {
+        if steps[1] != 0.0 { return Message::ZoomTracks { steps: steps[1], y: at.y }.into(); }
+        Message::View(self.state().time.zoom(steps[0], at.x - HEADER_WIDTH)).into()
+    }
+
+    fn fit(&self) -> AppMessage {
+        Message::FitSong.into()
+    }
+
+    fn edge_scroll(&self, state: &CanvasState) -> [bool; 2] {
+        match state.drag {
+            Some(Drag::Clips { .. } | Drag::Box { .. }) => [true, true],
+            Some(Drag::Ruler { .. } | Drag::LoopEdge { .. } | Drag::LoopMove { .. }) => [true, false],
+            Some(Drag::Track { .. } | Drag::Mute { .. }) => [false, true],
+            None => [false, false],
+        }
+    }
+
+    fn hint(&self, state: &CanvasState, bounds: Rectangle, cursor: mouse::Cursor) -> String {
+        let command = timeline::COMMAND;
+        if let Some(drag) = state.drag {
+            return match drag {
+                Drag::Clips { .. } => "Hold Alt to move off the grid · Escape puts it back".into(),
+                Drag::Track { .. } => "Drop to move the track and its clips · Escape cancels".into(),
+                Drag::Mute { mute } => format!("Drag across more dots to {} them", if mute { "mute" } else { "unmute" }),
+                Drag::Box { .. } => "Release to select the clips in the box · Escape cancels".into(),
+                Drag::Ruler { .. } | Drag::LoopEdge { .. } | Drag::LoopMove { .. } => "Drag to set the loop · Escape cancels".into(),
+            };
+        }
+        let Some(p) = cursor.position_in(bounds) else { return String::new() };
+        if p.y < RULER_HEIGHT && p.x >= HEADER_WIDTH {
+            return match self.loop_at(p) {
+                Some(Some(_)) => "Drag to resize the loop · Right-click clears it".into(),
+                Some(None) => "Drag to move the loop · Right-click clears it".into(),
+                None if self.app.project.playlist.loop_range.is_some() => "Click to set where play starts · Drag to set a new loop · Right-click clears the loop".into(),
+                None => "Click to set where play starts · Drag to set a loop".into(),
+            };
+        }
+        if p.x < HEADER_WIDTH {
+            if (self.track_at(p.y).max(0) as usize) >= self.app.project.playlist.tracks.len() || p.y < RULER_HEIGHT { return String::new(); }
+            return if p.x < MUTE_WIDTH { "Click to mute the track · Drag to mute several".into() }
+                else { "Click to select · Drag to reorder · Double-click to rename · Right-click for more".into() };
+        }
+        let modifiers = self.app.ui.modifiers;
+        match self.hit(p) {
+            Some(_) if modifiers.alt() => "Click to split the clip here".into(),
+            Some(_) if modifiers.command() => "Click to add the clip to the selection or remove it".into(),
+            Some(_) if modifiers.shift() => "Drag to copy the selected clips".into(),
+            Some((_, Some(_))) if self.state().stretch_mode => "Drag to stretch audio or trim the clip".into(),
+            Some((_, Some(_))) => "Drag to trim the clip".into(),
+            Some(_) => "Drag to move · Shift+drag to copy · Alt+click to split · Double-click to open · Right-click for more".into(),
+            None if modifiers.command() => "Drag to select clips".into(),
+            None => format!("Click to place {} · {command}+drag to select · Drop WAV files to import", source_name(self.app, super::brush(self.app))),
         }
     }
 }

@@ -9,7 +9,7 @@ use rune::{Cursor, Drag, El, Phase, Tx, col, el, icon, row, spacer, text};
 use super::{App, JOBS_HEIGHT, Message, TRANSPORT_HEIGHT};
 use crate::keys::Action;
 use crate::menu;
-use crate::panels::{self, automation, browser, channel_rack, mixer, parameters, piano_roll, playlist, settings};
+use crate::panels::{self, automation, browser, carry, channel_rack, mixer, parameters, piano_roll, playlist, settings};
 use crate::theme::{self, C};
 use crate::ui::{self, icons, widgets::{self, Btn, Choice, Look}};
 
@@ -17,6 +17,8 @@ use crate::ui::{self, icons, widgets::{self, Btn, Choice, Look}};
 pub(super) const GUTTER: f32 = 6.0;
 /// Width of the invisible handle that drags a split line.
 const HANDLE: f32 = 10.0;
+/// Height of the line at the bottom that says what the mouse does.
+pub(super) const HINTS_HEIGHT: f32 = 24.0;
 /// Corner radius of a tile.
 const TILE_RADIUS: f32 = 8.0;
 
@@ -26,7 +28,7 @@ impl App {
         let mut layers = el().w_full().h_full()
             .child(self.workspace());
         if let Some(toast) = self.toast() { layers = layers.child(toast); }
-        if let Some(label) = browser::drag_label(self) { layers = layers.child(label); }
+        if let Some(label) = browser::drag_label(self).or_else(|| carry::drag_label(self)) { layers = layers.child(label); }
         if self.settings.open { layers = layers.child(self.settings_modal()); }
         if let Some(palette) = &self.palette { layers = layers.child(crate::palette::view(self, palette)); }
         if let Some(open) = &self.menu { layers = layers.child(menu::view(self, open)); }
@@ -46,13 +48,48 @@ impl App {
             let area = self.tile_area();
             base = base.child(self.tile_tabs().absolute(0.0, area.y - GUTTER - theme::HEADER_HEIGHT));
         }
+        // The outlines sit above the headers and rows, which would otherwise cover them,
+        // and outside the desk, where a dropped item would find them instead of its target.
+        let mut outlines = el().absolute(0.0, 0.0).w(self.window.width).h(self.window.height).inert();
         for (tile, rect) in self.tile_rects() {
             base = base.child(self.tile(tile, rect));
+            outlines = outlines.child(self.tile_outline(tile, rect));
         }
         for split in self.split_handles() {
             base = base.child(split_handle(split));
         }
-        base
+        // Last, since the canvases above say what the mouse does in them.
+        if self.showing_hints() { base = base.child(self.hints()); }
+        el().absolute(0.0, 0.0).w(self.window.width).h(self.window.height).child(base).child(outlines)
+    }
+
+    /// What the mouse does where it is, and the value being changed.
+    fn hints(&self) -> El {
+        let hint = self.ui.hint.borrow().clone();
+        let dragging = self.carry.is_some_and(|c| c.moved) || self.browser.drag.is_some_and(|d| d.moved);
+        let hint = if carry::spot(self).is_some() || browser::drop_target(self).is_some() {
+            "Release to drop it here · Escape cancels".to_string()
+        } else if dragging {
+            "Drag it to where it should go · Escape cancels".to_string()
+        } else if !hint.is_empty() { hint } else { self.panel_hint() };
+        let mut line = row().key("hints").absolute(0.0, self.window.height - HINTS_HEIGHT).size(self.window.width, HINTS_HEIGHT).px(14.0).gap(16.0).center_y()
+            .child(text(hint).font(theme::SMALL_TEXT).color(C.text_faint).single_line().truncate().grow(1.0).shrink().min_w(0.0));
+        if self.adjusting() && let Some(&(target, value)) = self.last_touched.front() {
+            line = line.child(text(format!("{}: {}", self.target_name(target), self.value_text(target, value))).font(theme::NUMBER).color(C.text).single_line());
+        }
+        line
+    }
+
+    /// The hint for a panel without one for the exact spot, and for no panel.
+    fn panel_hint(&self) -> String {
+        match self.hovered_panel() {
+            Some(Panel::Browser) => "Click a plugin to add it · Drag it onto a channel or a mixer insert".into(),
+            Some(Panel::ChannelRack) => "Drag across steps to draw them · Drag a channel to reorder it, or onto a mixer insert to send it there · Double-click opens it · Drop WAV files for samplers".into(),
+            Some(Panel::Mixer) => "Drag strips and effects to reorder them · Double-click a strip's name to rename it · Right-click a fader to automate it".into(),
+            Some(Panel::Parameters) => "Drag a slider, with Shift for fine steps · Right-click to automate".into(),
+            Some(_) => "Drag a tile's header onto another tile to swap them · Double-click it to fill the window".into(),
+            None => format!("Point at anything to see what it does · {}", panels::action_hint(self, Action::Palette)),
+        }
     }
 
     /// The last status message at the bottom right, fading out unless it is an error.
@@ -73,7 +110,9 @@ impl App {
             .opacity(alpha)
             .key("toast")
             .role("status");
-        Some(el().absolute(0.0, 0.0).w(self.window.width).h(self.window.height).items_end().justify_end().padding(16.0).child(card))
+        Some(el().absolute(0.0, 0.0).w(self.window.width).h(self.window.height).items_end().justify_end().padding(16.0)
+            // Above the hint line and the scroll bars.
+            .pb(20.0 + ui::canvas::BAR + if self.showing_hints() { HINTS_HEIGHT } else { 0.0 }).child(card))
     }
 
     /// One tab per tile, for narrow windows that show one tile at a time.
@@ -124,8 +163,7 @@ impl App {
         let layout = self.layout();
         let panel = layout.panel(id);
         let focused = layout.focused == id;
-        let compact = self.compact();
-        let highlight = focused && !layout.zoomed && !compact && layout.leaves().len() > 1;
+        let highlight = self.highlighted(id);
         let body = match panel {
             Panel::Browser => browser::view(self),
             Panel::ChannelRack => channel_rack::view(self),
@@ -136,15 +174,24 @@ impl App {
             Panel::Parameters => parameters::view(self),
             Panel::Settings => settings::view(self),
         };
-        let border = if highlight { C.accent.alpha(0.55) } else { C.border };
         col().key(format!("tile-{}", id.0)).absolute(rect.x, rect.y).size(rect.width, rect.height)
             .fill(C.surface)
             .radius(TILE_RADIUS)
             .clip_rounded(TILE_RADIUS)
             .child(self.tile_header(id, panel, rect.width, highlight))
             .child(col().w_full().grow(1.0).min_h(0.0).clip_rounded(0.0).child(body))
-            // The outline sits above the header and rows, which would otherwise cover it.
-            .child(el().absolute(0.0, 0.0).size(rect.width, rect.height).radius(TILE_RADIUS).border(1.0, border).inert())
+    }
+
+    fn tile_outline(&self, id: TileId, rect: Rect) -> El {
+        let target = carry::spot(self) == Some(carry::Spot::Swap(id));
+        let border = if target { C.accent } else if self.highlighted(id) { C.accent.alpha(0.55) } else { C.border };
+        el().absolute(rect.x, rect.y).size(rect.width, rect.height).radius(TILE_RADIUS).border(1.0, border)
+    }
+
+    /// Whether to mark the tile as the focused one, when there are others in sight.
+    fn highlighted(&self, id: TileId) -> bool {
+        let layout = self.layout();
+        layout.focused == id && !layout.zoomed && !self.compact() && layout.leaves().len() > 1
     }
 
     fn tile_header(&self, id: TileId, panel: Panel, width: f32, highlight: bool) -> El {
@@ -152,7 +199,7 @@ impl App {
         let compact = self.compact();
         let more = panels::help(
             Btn::new("").icon(&icons::MORE).ghost().build(menu::Message::Open(menu::Item::Tools(id))),
-            format!("{} tools, split, focus, and close: {}\nDouble-click the header to fill the window", panels::sentence(&panel.to_string()), panels::action_hint(self, Action::PanelTools)),
+            format!("{} tools, split, focus, and close: {}\nDouble-click the header to fill the window; drag it onto another tile to swap them", panels::sentence(&panel.to_string()), panels::action_hint(self, Action::PanelTools)),
         );
         let mut bar = row().h(theme::HEADER_HEIGHT).pl(6.0).pr(4.0).gap(6.0).center_y().w_full()
             .fill(if highlight { C.raised } else { C.header })
@@ -173,7 +220,10 @@ impl App {
         }
         bar = bar.child(more);
         let bar = bar.on_secondary_press(move |app: &mut App, _, tx: &mut Tx| ui::send(app, tx, menu::Message::Open(menu::Item::Tools(id)).into()));
-        if compact { bar } else { bar.on_double_press_tx(ui::on(Message::TileAction(id, Action::Zoom))) }
+        if compact { return bar; }
+        let bar = bar.on_double_press_tx(ui::on(Message::TileAction(id, Action::Zoom)));
+        // One tile that fills the window has nothing to trade places with.
+        if layout.zoomed || layout.leaves().len() < 2 { bar } else { carry::source(self, carry::Item::Tile(id), None, bar) }
     }
 
     fn primary_tools(&self, panel: Panel, width: f32) -> El {
@@ -209,7 +259,7 @@ impl App {
                 if width >= 668.0 { tools.push(piano_roll::ghosts_toggle(self)); }
             }
             Panel::Mixer if width >= 90.0 => tools.push(Btn::new("Insert").icon(&icons::PLUS).ghost().help("Add a mixer insert").build(mixer::Message::AddInsert)),
-            Panel::Automation if width >= 170.0 => {
+            Panel::Automation if width >= 130.0 => {
                 use automation::Tool;
                 let items = [("Edit", Tool::Edit), ("Draw", Tool::Draw), ("Line", Tool::Line)].into_iter().map(|(label, tool)| {
                     let message: Message = automation::Message::Tool(tool).into();
@@ -268,13 +318,51 @@ impl App {
         let clock = panels::help(
             col().w(92.0).h(32.0).px(10.0).justify_center().radius(theme::RADIUS).fill(C.well).border(1.0, C.border)
                 .child(text(position).font(theme::CLOCK).color(C.text).single_line())
-                .key("clock"),
-            "Position: bar.beat.fraction",
+                .key("clock")
+                .cursor(Cursor::ResizeColumn)
+                // Eight points a beat.
+                .on_drag(|app: &mut App, d: &mut Drag, tx: &mut Tx| {
+                    if d.phase == Phase::Down {
+                        ui::touch(app);
+                        app.ui.clock = Some(app.clock());
+                        d.data = 0.0;
+                        return;
+                    }
+                    let Some(before) = app.ui.clock else { return };
+                    if d.phase == Phase::Up { app.ui.clock = None; }
+                    if d.cancelled() {
+                        if d.data != 0.0 { app.set_clock(before); }
+                    } else if d.phase == Phase::Move && (d.data != 0.0 || d.dx.abs() >= 3.0) {
+                        d.data = 1.0;
+                        let tick = before[2] + f64::from(d.dx) / 8.0 * f64::from(daw_model::time::TICKS_PER_BEAT);
+                        ui::send(app, tx, Message::Scrub(tick.max(0.0)));
+                    }
+                })
+                .on_double_press_tx(ui::on(Message::Scrub(0.0))),
+            "Position: bar.beat.fraction\nDrag sideways to move it; double-click for the start",
         );
         let bpm_text = self.bpm_text.clone().unwrap_or_else(|| format!("{}", self.project.bpm));
         let tempo = row().gap(6.0).center_y()
             .child(widgets::field(self, "tempo", &bpm_text, "120", Message::SetBpm, Some(Message::BpmDone)).w(64.0))
-            .child(widgets::label("BPM"));
+            .child(widgets::label("BPM").key("tempo-drag").cursor(Cursor::ResizeRow)
+                .help("Drag up or down to change the tempo; Shift for tenths")
+                .on_drag(|app: &mut App, d: &mut Drag, tx: &mut Tx| {
+                    if d.phase == Phase::Down {
+                        ui::touch(app);
+                        app.ui.bpm = Some(app.project.bpm);
+                        return;
+                    }
+                    let Some(start) = app.ui.bpm else { return };
+                    if d.phase == Phase::Up {
+                        app.ui.bpm = None;
+                        return ui::send(app, tx, if d.cancelled() { Message::CancelEdit } else { Message::EndEdit });
+                    }
+                    let steps = f64::from((-d.dy / 4.0).round());
+                    let bpm = if steps == 0.0 { start }
+                        else if tx.mods().shift { ((start + steps * 0.1) * 1000.0).round() / 1000.0 }
+                        else { start.round() + steps };
+                    ui::send(app, tx, Message::BpmDrag(bpm));
+                }));
         let song = matches!(self.mode, PlayMode::Song);
         let mode_hint = panels::action_hint(self, Action::ToggleMode);
         let mode = widgets::segmented(vec![
@@ -290,6 +378,7 @@ impl App {
             left = left.child(Btn::new("Pattern").ghost().build(menu::Message::Open(menu::Item::PatternTools)));
         }
         let mut record = row().gap(2.0).center_y()
+            .child(widgets::label("Record").mr(2.0))
             .child(icon(&icons::RECORD, 12.0).color(if self.record || self.midi.recording || self.session.recording_armed() { C.record } else { C.text_faint }).ml(2.0).mr(4.0))
             .child(panels::arm(self, if wide >= 1180.0 { "Automation" } else { "Auto" }, Action::ToggleRecord, self.record))
             .child(panels::arm(self, "MIDI", Action::ToggleMidiRecord, self.midi.recording))
@@ -308,6 +397,11 @@ impl App {
         };
         let status = text(scan.clone()).font(theme::SMALL_TEXT).color(C.text_faint).single_line().truncate().shrink().help(scan);
         let mut files = row().gap(4.0).center_y();
+        if wide >= 860.0 {
+            files = files
+                .child(Btn::new("").icon(&icons::UNDO).ghost().key("undo").disabled(self.undo.is_empty()).help(panels::action_hint(self, Action::Undo)).build(Message::Action(Action::Undo)))
+                .child(Btn::new("").icon(&icons::REDO).ghost().key("redo").disabled(self.redo.is_empty()).help(panels::action_hint(self, Action::Redo)).build(Message::Action(Action::Redo)));
+        }
         if wide >= 1100.0 { files = files.child(Btn::new("Save").ghost().help(panels::action_hint(self, Action::Save)).build(Message::Action(Action::Save))); }
         if wide >= 1260.0 { files = files.child(Btn::new("Export").ghost().help(panels::action_hint(self, Action::Export)).build(Message::Action(Action::Export))); }
         files = files
@@ -354,7 +448,7 @@ pub(crate) fn modal(app: &App, dialog: El, close: Message, top: f32) -> El {
 
 /// The panel name at the start of a tile header, opening the list of panels.
 fn panel_picker(key: &str, name: &str, choices: Vec<Choice>, focused: bool) -> El {
-    let open = widgets::Dropdown { key: key.to_string(), choices, width: 170.0 };
+    let open = widgets::Dropdown::new(key.to_string(), choices, 170.0);
     row().key(key.to_string()).h(26.0).pl(8.0).pr(4.0).gap(4.0).center_y().radius(theme::RADIUS)
         .child(text(name.to_string()).font(theme::LABEL).color(if focused { C.text } else { C.text_dim }).single_line())
         .child(icon(&icons::CHEVRON, 12.0).color(C.text_faint))
@@ -382,9 +476,11 @@ fn split_handle(split: Split) -> El {
         Axis::Vertical => (Cursor::ResizeRow, el().absolute(12.0, (HANDLE - 2.0) / 2.0).size((rect.width - 24.0).max(0.0), 2.0)),
     };
     let path = split.path.clone();
+    let even = split.path.clone();
     el().absolute(rect.x, rect.y).size(rect.width, rect.height).cursor(cursor)
         .child(line.radius(1.0).fill(Color::TRANSPARENT).hover(C.accent.alpha(0.5)))
         .hover_group()
+        .on_double_press_tx(ui::on(Message::SplitEven(even)))
         .on_drag(move |app: &mut App, d: &mut Drag, tx: &mut Tx| {
             let [x, y] = d.window_point();
             let scale = f32::from(app.config.ui_scale) / 100.0;

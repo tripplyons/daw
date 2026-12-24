@@ -14,7 +14,7 @@ use crate::input::{self as keyboard, Point, Size};
 use crate::task::Task;
 use crate::keys::{Action, Keymap};
 use crate::menu::{self, Menu};
-use crate::panels::{automation, browser, channel_rack, mixer, parameters, piano_roll, playlist, settings};
+use crate::panels::{automation, browser, carry, channel_rack, mixer, parameters, piano_roll, playlist, settings};
 use crate::session::Session;
 
 pub mod audio;
@@ -93,6 +93,14 @@ pub enum Message {
     MousePressed,
     MouseReleased,
     SplitDrag(Vec<bool>),
+    /// Double click on a split line: make both sides the same size.
+    SplitEven(Vec<bool>),
+    /// Dragging a channel, insert, effect, or tile.
+    Carry(carry::Message),
+    /// Tempo while its label is dragged.
+    BpmDrag(f64),
+    /// Move playback to this tick of the song or pattern.
+    Scrub(f64),
     SetPanel(TileId, Panel),
     /// Focus a tile; in a narrow window this shows it.
     FocusTile(TileId),
@@ -115,6 +123,8 @@ pub enum Message {
     Rescan,
     /// End of a continuous edit.
     EndEdit,
+    /// Escape during a continuous edit: put the value back.
+    CancelEdit,
     Browser(browser::Message),
     Rack(channel_rack::Message),
     PianoRoll(piano_roll::Message),
@@ -183,6 +193,8 @@ pub struct App {
     pub palette: Option<crate::palette::Palette>,
     pub window: Size,
     pub cursor: Point,
+    /// What is being dragged from one place in the workspace to another.
+    pub carry: Option<carry::Carry>,
     dragging_split: Option<Vec<bool>>,
     undo: Vec<history::Snapshot>,
     redo: Vec<history::Snapshot>,
@@ -251,6 +263,7 @@ impl App {
             palette: None,
             window: Size::new(1400.0, 860.0),
             cursor: Point::ORIGIN,
+            carry: None,
             dragging_split: None,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -336,6 +349,24 @@ impl App {
         self.session.audio_progress().is_some() || self.session.preparation_error.is_some() || self.rendering.progress().is_some()
     }
 
+    /// Whether the hint line shows. Short windows keep the room for tiles.
+    fn showing_hints(&self) -> bool {
+        self.config.hints && self.window.height >= 520.0
+    }
+
+    /// The panel whose tile is under the pointer.
+    pub fn hovered_panel(&self) -> Option<Panel> {
+        let p = self.cursor;
+        let (tile, _) = self.tile_rects().into_iter()
+            .find(|(_, r)| (r.x..r.x + r.width).contains(&p.x) && (r.y..r.y + r.height).contains(&p.y))?;
+        Some(self.layout().panel(tile))
+    }
+
+    /// Whether a slider, fader, or other continuous edit is under way.
+    fn adjusting(&self) -> bool {
+        self.editing
+    }
+
     /// Width of the tile showing `panel`, if one is on screen.
     pub fn panel_width(&self, panel: Panel) -> Option<f32> {
         let tile = self.layout().find_panel(panel)?;
@@ -347,7 +378,8 @@ impl App {
         let top = TRANSPORT_HEIGHT + tabs + if self.showing_jobs() { JOBS_HEIGHT } else { 0.0 };
         // Tiles keep a gutter from the window edges and the bars above them, as between each other.
         let gap = view::GUTTER;
-        Rect { x: gap, y: top + gap, width: (self.window.width - 2.0 * gap).max(1.0), height: (self.window.height - top - 2.0 * gap).max(1.0) }
+        let hints = if self.showing_hints() { view::HINTS_HEIGHT - gap } else { 0.0 };
+        Rect { x: gap, y: top + gap, width: (self.window.width - 2.0 * gap).max(1.0), height: (self.window.height - top - hints - 2.0 * gap).max(1.0) }
     }
 
     /// Whether a tile showing `panel` is on screen.
@@ -361,7 +393,7 @@ impl App {
     }
 
     /// The tiles on screen and where they are, with gaps for split lines.
-    fn tile_rects(&self) -> Vec<(TileId, Rect)> {
+    pub fn tile_rects(&self) -> Vec<(TileId, Rect)> {
         let area = self.tile_area();
         if self.compact() { return vec![(self.layout().focused, area)]; }
         self.layout().rects_with_gap(area, view::GUTTER)
@@ -407,7 +439,7 @@ impl App {
     /// Checkpoint once at the start of a continuous edit such as a slider drag.
     pub fn begin_edit(&mut self) {
         if !self.editing {
-            self.checkpoint();
+            self.checkpoint_drag();
             self.editing = true;
         }
     }
@@ -543,8 +575,11 @@ impl App {
         if matches!(&event, keyboard::Event::KeyReleased { .. })
             && self.computer_key(&event, typing) { return Task::none(); }
         if let keyboard::Event::KeyReleased { key: keyboard::Key::Named(keyboard::key::Named::ArrowUp | keyboard::key::Named::ArrowDown), .. } = &event {
-            playlist::update(self, playlist::Message::AudioPitchDone);
-            self.finish_edit();
+            // A slider or drag in hand is not done yet.
+            if !self.ui.gesturing() {
+                playlist::update(self, playlist::Message::AudioPitchDone);
+                self.finish_edit();
+            }
         }
         if self.settings.capturing.is_some() {
             settings::key(self, &event);
@@ -633,6 +668,7 @@ impl App {
             Message::MouseMoved(point) => {
                 self.cursor = point;
                 browser::moved(self, point);
+                carry::moved(self, point);
                 if let Some(path) = self.dragging_split.clone() {
                     self.drag_split(&path, point);
                 }
@@ -650,9 +686,30 @@ impl App {
             Message::MouseReleased => {
                 self.dragging_split = None;
                 self.finish_edit();
+                carry::released(self);
                 return browser::released(self);
             }
             Message::SplitDrag(path) => self.dragging_split = Some(path),
+            Message::SplitEven(path) => {
+                self.dragging_split = None;
+                self.layout_mut().set_split_ratio(&path, 0.5);
+            }
+            Message::Carry(message) => carry::update(self, message),
+            Message::BpmDrag(bpm) => {
+                let bpm = bpm.clamp(*Project::BPM.start(), *Project::BPM.end());
+                if bpm == self.project.bpm { return Task::none(); }
+                self.begin_edit();
+                self.bpm_text = None;
+                self.project.bpm = bpm;
+                self.edited();
+            }
+            Message::Scrub(tick) => match self.mode {
+                PlayMode::Song => playlist::update(self, playlist::Message::Seek(tick)),
+                PlayMode::Pattern(id) => {
+                    let end = self.project.pattern(id).map_or(0.0, |p| p.length.saturating_sub(1) as f64);
+                    piano_roll::update(self, piano_roll::Message::Seek(tick.min(end)));
+                }
+            },
             Message::SetPanel(tile, panel) => {
                 self.layout_mut().set_panel(tile, panel);
                 self.layout_mut().focused = tile;
@@ -711,8 +768,8 @@ impl App {
             Message::ScanProgress(progress) => self.scan = Some(progress),
             Message::ScanDone(catalog) => {
                 self.scan = None;
-                let failed = catalog.failed.len();
-                self.set_status(format!("{} plugins, {failed} failed", catalog.plugins.len()));
+                let (found, failed) = (catalog.plugins.len(), catalog.failed.len());
+                self.set_status(if failed == 0 { format!("found {found} plugins") } else { format!("found {found} plugins, {failed} failed") });
                 self.catalog = catalog;
             }
             Message::Rescan => {
@@ -724,6 +781,10 @@ impl App {
             Message::EndEdit => {
                 playlist::update(self, playlist::Message::AudioPitchDone);
                 self.finish_edit();
+            }
+            Message::CancelEdit => {
+                self.playlist.pitch_edit = None;
+                if self.editing { self.revert_edit(); }
             }
             Message::Browser(message) => return browser::update(self, message),
             Message::Rack(message) => return channel_rack::update(self, message),
@@ -831,6 +892,8 @@ impl App {
             Panel::PianoRoll => piano_roll::key(self, key, modifiers),
             Panel::Playlist => playlist::key(self, key, modifiers),
             Panel::Automation => automation::key(self, key, modifiers),
+            Panel::ChannelRack => channel_rack::key(self, key),
+            Panel::Mixer => mixer::key(self, key),
             _ => false,
         };
     }
@@ -838,11 +901,14 @@ impl App {
     fn tick(&mut self) {
         self.session.release_previews(Instant::now());
         let shared = self.session.shared();
+        let before = self.position;
         self.position = shared.position();
         let playing = shared.playing();
+        let kept_playing = self.playing && playing;
         let stopped = self.playing && !playing;
         self.playing = playing;
         self.meters = (0..self.project.mixer.inserts.len()).map(|i| shared.take_peak(i)).collect();
+        if kept_playing { self.follow_playhead(before); }
         if stopped {
             automation::stopped(self);
         }
@@ -857,6 +923,26 @@ impl App {
         if minutes > 0 && self.dirty && self.revision != self.autosaved_revision
             && self.last_autosave.elapsed() >= Duration::from_secs(minutes.saturating_mul(60)) {
             self.autosave();
+        }
+    }
+
+    /// Keep the playhead in view in the panel that shows it.
+    fn follow_playhead(&mut self, before: f64) {
+        // A view being dragged stays with the hand.
+        if !self.config.follow_playhead || self.ui.dragging.is_some() || self.ui.pan.is_some() { return; }
+        if self.mode == PlayMode::Song { automation::follow(self, before); }
+        let now = self.position;
+        let width = |key: &str| self.ui.sizes.borrow().get(key).map(|s| s.width);
+        match self.mode {
+            PlayMode::Song => {
+                let Some(width) = width("playlist") else { return };
+                if let Some(view) = self.playlist.time.follow(width - playlist::HEADER_WIDTH, before, now) { self.playlist.time = view; }
+            }
+            PlayMode::Pattern(id) if id == self.selected_pattern => {
+                let Some(width) = width("piano-roll") else { return };
+                if let Some(view) = self.piano_roll.time.follow(width - piano_roll::KEYS_WIDTH, before, now) { self.piano_roll.time = view; }
+            }
+            PlayMode::Pattern(_) => {}
         }
     }
 
@@ -1144,9 +1230,27 @@ impl App {
         h.finish()
     }
 
+    /// Forget the drags that end only when the button comes up, for when it
+    /// comes up unseen.
+    pub fn drop_drags(&mut self) {
+        self.dragging_split = None;
+        self.carry = None;
+        self.browser.drag = None;
+    }
+
+    /// Where the clock and its start markers are, to put them back.
+    pub fn clock(&self) -> [f64; 3] {
+        [self.song_start, self.pattern_start, self.position]
+    }
+
+    pub fn set_clock(&mut self, [song, pattern, position]: [f64; 3]) {
+        (self.song_start, self.pattern_start, self.position) = (song, pattern, position);
+        self.session.seek(position);
+    }
+
     /// Whether something follows the pointer, so every move needs a new view.
     pub fn follows_pointer(&self) -> bool {
-        self.browser.drag.is_some_and(|d| d.moved) || self.dragging_split.is_some() || self.browser.drag.is_some()
+        self.browser.drag.is_some_and(|d| d.moved) || self.dragging_split.is_some() || self.browser.drag.is_some() || self.carry.is_some()
     }
 
     /// A text field lost keyboard focus: apply what was typed.

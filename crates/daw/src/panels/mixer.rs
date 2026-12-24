@@ -7,9 +7,10 @@ use std::cell::Cell;
 use rune::{El, Tx, col, el, row, spacer, text};
 
 use super::browser::{self, DropZone};
+use super::carry::{self, Item};
 use super::label;
 use crate::app::{App, Message as AppMessage};
-use crate::input::ScrollDelta;
+use crate::input::{Key, ScrollDelta, key::Named};
 use crate::menu;
 use crate::task::Task;
 use crate::theme::{self, C};
@@ -37,6 +38,7 @@ pub enum Message {
     Solo { id: InsertId, exclusive: bool },
     RemoveEffect(InsertId, usize),
     RaiseEffect(InsertId, usize),
+    LowerEffect(InsertId, usize),
     AddInsert,
     DeleteInsert,
     Output(InsertId, InsertId),
@@ -211,13 +213,12 @@ pub fn update(app: &mut App, message: Message) -> Task {
             app.edited();
         }
         Message::RaiseEffect(id, index) => {
+            if index > 0 { return update(app, Message::LowerEffect(id, index - 1)); }
+        }
+        Message::LowerEffect(id, index) => {
+            if app.project.mixer.insert(id).is_none_or(|i| index + 1 >= i.effects.len()) { return Task::none(); }
             app.checkpoint();
-            if let Some(insert) = app.project.mixer.insert_mut(id)
-                && index > 0
-                && index < insert.effects.len()
-            {
-                insert.effects.swap(index, index - 1);
-            }
+            if let Some(insert) = app.project.mixer.insert_mut(id) { insert.effects.swap(index, index + 1); }
             app.edited();
         }
         Message::DeleteInsert => {
@@ -255,6 +256,19 @@ fn send_row(name: String, from: InsertId, to: InsertId, level: f32) -> El {
             .child(text(gain_text(level)).font(theme::NUMBER).color(C.text_dim).single_line()))
 }
 
+/// Left and right select the insert beside this one.
+pub fn key(app: &mut App, key: &Key) -> bool {
+    let step = match key {
+        Key::Named(Named::ArrowLeft) => -1,
+        Key::Named(Named::ArrowRight) => 1,
+        _ => return false,
+    };
+    let inserts = &app.project.mixer.inserts;
+    let Some(at) = inserts.iter().position(|i| i.id == app.selected_insert) else { return false };
+    app.selected_insert = inserts[at.saturating_add_signed(step).min(inserts.len() - 1)].id;
+    true
+}
+
 pub fn toolbar(app: &App) -> El {
     let mut items = vec![Btn::new("Insert").icon(&icons::PLUS).help("Add a mixer insert").build(Message::AddInsert)];
     if app.selected_insert != daw_model::MASTER {
@@ -268,8 +282,8 @@ fn strip(app: &App, index: usize, insert: &Insert) -> El {
     let selected = app.selected_insert == id;
     let (left, right) = app.meters.get(index).copied().unwrap_or((0.0, 0.0));
     let color = app.project.insert_color(id).map(theme::rgb);
-    let fader = widgets::fader(insert.volume, (0.0, 2.0), 1.0, 150.0, move |v| Message::Volume(id, v).into())
-        .help(format!("Volume: {}\nDouble-click for 0 dB; right-click to automate", gain_text(insert.volume)))
+    let help = format!("Volume: {}\nDouble-click for 0 dB; right-click to automate", gain_text(insert.volume));
+    let fader = widgets::fader(insert.volume, (0.0, 2.0), 1.0, 150.0, &help, move |v| Message::Volume(id, v).into())
         .on_secondary_press(move |app: &mut App, _, tx: &mut Tx| ui::send(app, tx, AppMessage::Automate(Target::InsertVolume(id))));
     let pan = Slider::new(insert.pan, (-1.0, 1.0)).bipolar().default(0.0).width(STRIP_WIDTH - 14.0).color(C.text_dim)
         .help(format!("Pan: {}\nDouble-click to center; right-click to automate", pan_text(insert.pan)))
@@ -301,9 +315,17 @@ fn strip(app: &App, index: usize, insert: &Insert) -> El {
                 let exclusive = !ui::modifiers(tx.mods()).command();
                 ui::send(app, tx, Message::Solo { id, exclusive }.into());
             }));
-    let body = col().w(STRIP_WIDTH).h_full().items_center().gap(6.0).pt(0.0).pb(8.0)
+    // The top of a strip is what picks it up; the master stays first.
+    let mut head = col().w_full().items_center().gap(6.0).pb(4.0)
         .child(el().w_full().h(3.0).fill(color.unwrap_or(rune::Color::TRANSPARENT)))
         .child(name.mt(4.0))
+        .key(format!("strip-head-{}", id.0))
+        .help(if id == daw_model::MASTER { "Double-click to rename" } else { "Drag to reorder; double-click to rename; right-click for more" })
+        .on_double_press_tx(ui::on(menu::Message::OpenRename(menu::Item::Insert(id))));
+    head = if id == daw_model::MASTER { head.on_press_tx(ui::on(Message::Select(id))) }
+        else { carry::source(app, Item::Insert(id), Some(Message::Select(id).into()), head.cursor(rune::Cursor::Grab)) };
+    let body = col().w(STRIP_WIDTH).h_full().items_center().gap(6.0).pt(0.0).pb(8.0)
+        .child(head)
         .child(small(output))
         .child(small(sidechain))
         .child(spacer())
@@ -378,9 +400,16 @@ fn pane(app: &App) -> El {
         let has_sidechain = app.session.sidechain_input(instance) == Some(true);
         let name = if has_sidechain { format!("{name} · SC") } else { name };
         let hint = if has_sidechain { "Open or close the editor\nHas a sidechain input (SC)" } else { "Open or close the editor" };
-        chain = chain.child(row().gap(2.0).center_y().w_full()
-            .child(Btn::new(name).width(PANE_WIDTH - 28.0 - 52.0).start().look(if app.session.editor_open(instance) { Look::On } else { Look::Raised }).help(hint).build(AppMessage::TogglePlugin(instance)))
+        let grip = carry::source(app, Item::Effect(instance), None, el().w(14.0).h(theme::CONTROL_HEIGHT).center().cursor(rune::Cursor::Grab)
+            .child(rune::icon(&icons::GRIP, 12.0).color(C.text_faint)))
+            .key(format!("grip-{}", instance.0)).help("Drag to reorder, or onto another insert");
+        let lit = carry::spot(app) == Some(carry::Spot::Place(Item::Effect(instance)));
+        chain = chain.child(row().key(carry::effect_key(instance)).gap(2.0).center_y().w_full().radius(theme::RADIUS)
+            .outline(if lit { 1.5 } else { 0.0 }, 0.0, C.accent)
+            .child(grip)
+            .child(Btn::new(name).width(PANE_WIDTH - 28.0 - 94.0).start().look(if app.session.editor_open(instance) { Look::On } else { Look::Raised }).help(hint).build(AppMessage::TogglePlugin(instance)))
             .child(Btn::new("").icon(&icons::UP).ghost().disabled(index == 0).help("Move up the chain").build(Message::RaiseEffect(insert.id, index)))
+            .child(Btn::new("").icon(&icons::CHEVRON).ghost().disabled(index + 1 == insert.effects.len()).help("Move down the chain").build(Message::LowerEffect(insert.id, index)))
             .child(Btn::new("").icon(&icons::CLOSE).ghost().help("Remove effect").build(Message::RemoveEffect(insert.id, index))));
     }
     if insert.effects.is_empty() {

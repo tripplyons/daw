@@ -6,8 +6,13 @@
 //! menu. Cmd+drag selects a box, Cmd+click adds a clip to the selection or
 //! removes it, Shift+drag copies the selection, Alt bypasses snapping, and
 //! Alt click splits a clip. Click a track name to select it, drag it to
-//! reorder, or click its dot to mute it; right click it for its menu. In the
-//! ruler, click seeks, drag sets the loop, and right click clears the loop.
+//! reorder, or double click it to rename; click its dot to mute it, or drag
+//! down the dots to mute several; right click it for its menu. In the
+//! ruler, click seeks, drag sets the loop, dragging the loop's strip moves
+//! it, dragging an end of it resizes it, and right click clears it. Arrow
+//! keys nudge the selected clips. WAV files land where they are dropped.
+
+use std::path::PathBuf;
 
 use daw_engine::song::PlayMode;
 use daw_model::time::{Grid, Ticks};
@@ -19,13 +24,14 @@ pub use super::timeline::Edge;
 use super::{label, pick_sized, tool, toggle};
 use crate::app::audio::audio_ticks;
 use crate::app::{App, Message as AppMessage};
-use crate::input::{Key, Modifiers};
+use crate::input::{Key, Modifiers, Point, key::Named};
 use crate::keys::Action;
 use crate::theme::C;
-use crate::ui::{canvas, icons, widgets::{self, Btn, Choice, Slider}};
+use crate::ui::{self, canvas, icons, widgets::{self, Btn, Choice, Slider}};
 
 mod arrangement;
 use arrangement::Arrangement;
+pub use arrangement::HEADER_WIDTH;
 
 const MIN_TRACK_HEIGHT: f32 = 16.0;
 const MAX_TRACK_HEIGHT: f32 = 120.0;
@@ -122,6 +128,12 @@ pub enum Message {
     MuteSelection,
     View(TimeView),
     ScrollTracks(i32),
+    /// Start the view at a tick, a track, or both, from the scroll bars.
+    Show { scroll: Option<f64>, top: Option<f64> },
+    /// WAV files dropped on the tracks: one clip per file, from `track` down.
+    Drop { paths: Vec<PathBuf>, start: Ticks, track: usize },
+    /// Escape during a drag: put the clips back.
+    Cancel,
     /// Alt+scroll: track height, keeping the track under `y` in place.
     ZoomTracks { steps: f32, y: f32 },
     Add { start: Ticks, track: usize },
@@ -187,7 +199,7 @@ fn begin_drag(app: &mut App) {
     app.playlist.originals = app.project.playlist.clips.iter().filter(|c| selected.contains(&c.id)).cloned().collect();
 }
 
-fn grow_tracks(app: &mut App, needed: usize) {
+pub(crate) fn grow_tracks(app: &mut App, needed: usize) {
     while app.project.playlist.tracks.len() < needed {
         let number = app.project.playlist.tracks.len() + 1;
         app.project.playlist.tracks.push(daw_model::Track { name: format!("track {number}"), mute: false });
@@ -341,9 +353,19 @@ pub fn update(app: &mut App, message: Message) {
             let top = app.playlist.top_track as i32 + tracks;
             app.playlist.top_track = top.clamp(0, app.project.playlist.tracks.len().saturating_sub(1) as i32) as usize;
         }
+        Message::Show { scroll, top } => {
+            if let Some(scroll) = scroll { app.playlist.time.scroll = scroll.max(0.0); }
+            if let Some(top) = top { app.playlist.top_track = top.max(0.0).round() as usize; }
+        }
+        Message::Drop { paths, start, track } => app.drop_audio(&paths, start, track),
+        Message::Cancel => {
+            // Only placing a clip changes the project before the release.
+            if app.playlist.drag_added && app.revert_edit() { app.playlist.selected.clear(); }
+            app.playlist.cancel_drag();
+        }
         Message::Add { start, track } => {
             let brush = brush(app);
-            app.checkpoint();
+            app.checkpoint_drag();
             grow_tracks(app, track + 1);
             let id = match brush {
                 ClipSource::Audio(channel) => {
@@ -375,6 +397,10 @@ pub fn update(app: &mut App, message: Message) {
             let delta = timeline::snap_delta(ticks, grid, signature, bypass);
             let min_length = grid.step(signature).filter(|_| !bypass).unwrap_or(10);
             let originals = app.playlist.originals.clone();
+            // At the song start or the first track the whole group stops, so
+            // the clips keep their distances.
+            let shift = delta.max(-(originals.iter().map(|c| c.start).min().unwrap_or(0) as i64));
+            let tracks = tracks.max(-(originals.iter().map(|c| c.track).min().unwrap_or(0) as i32));
             let tempo = app.project.tempo_map();
             let mut preview = Vec::with_capacity(originals.len());
             let resizing = app.playlist.resizing;
@@ -417,8 +443,8 @@ pub fn update(app: &mut App, message: Message) {
                         clip.length = (original.length as i64 - delta) as Ticks;
                     }
                     None => {
-                        clip.start = (original.start as i64 + delta).max(0) as Ticks;
-                        clip.track = (original.track as i32 + tracks).max(0) as usize;
+                        clip.start = (original.start as i64 + shift) as Ticks;
+                        clip.track = (original.track as i32 + tracks) as usize;
                     }
                 }
                 preview.push(clip);
@@ -515,7 +541,8 @@ pub fn update(app: &mut App, message: Message) {
             app.edited();
         }
         Message::Mute(track) => {
-            app.checkpoint();
+            // A drag down the dots is one undo step; the release ends it.
+            app.begin_edit();
             if let Some(track) = app.project.playlist.tracks.get_mut(track) {
                 track.mute = !track.mute;
             }
@@ -549,7 +576,7 @@ pub fn update(app: &mut App, message: Message) {
             // Leave a bar of room after the end for adding to the song.
             let bar = app.project.signature.ticks_per_bar();
             let length = app.project.song_length().max(bar) + bar;
-            app.playlist.time = TimeView::fit(length as f64, width - arrangement::HEADER_WIDTH);
+            app.playlist.time = TimeView::fit(length as f64, width - HEADER_WIDTH - canvas::BAR);
         }
         Message::AddTrack => {
             app.checkpoint();
@@ -613,6 +640,30 @@ pub fn key(app: &mut App, key: &Key, modifiers: Modifiers) -> bool {
             let Some(first) = source.iter().map(|c| c.start).min() else { return true };
             let offset = app.project.grid.snap_floor(app.position as Ticks, app.project.signature) as i64 - first as i64;
             paste(app, source, offset);
+        }
+        Key::Named(named @ (Named::ArrowLeft | Named::ArrowRight | Named::ArrowUp | Named::ArrowDown)) => {
+            if app.playlist.selected.is_empty() {
+                // With no clip selected, the arrows walk the tracks.
+                let last = app.project.playlist.tracks.len().saturating_sub(1);
+                let Some(track) = app.playlist.selected_track else { return false };
+                match named {
+                    Named::ArrowUp => app.playlist.selected_track = Some(track.saturating_sub(1)),
+                    Named::ArrowDown => app.playlist.selected_track = Some((track + 1).min(last)),
+                    _ => return false,
+                }
+                return true;
+            }
+            let step = app.project.grid.step(app.project.signature).unwrap_or(daw_model::STEP_TICKS) as f64;
+            let (ticks, tracks) = match named {
+                Named::ArrowLeft => (-step, 0),
+                Named::ArrowRight => (step, 0),
+                Named::ArrowUp => (0.0, -1),
+                _ => (0.0, 1),
+            };
+            app.playlist.resizing = None;
+            begin_drag(app);
+            update(app, Message::Drag { ticks, tracks, bypass: false });
+            update(app, Message::End);
         }
         _ => return false,
     }
@@ -712,13 +763,23 @@ fn audio_controls(app: &App, clip: &Clip) -> El {
 }
 
 pub fn view(app: &App) -> El {
-    let canvas = canvas::view(app, "playlist", |app| Box::new(Arrangement { app, tempo: app.project.tempo_map() }));
+    let canvas = canvas::view(app, "playlist", |app| Box::new(Arrangement { app, tempo: app.project.tempo_map() }))
+        .on_drop_files(|app: &mut App, files, tx| {
+            app.ui.drop = None;
+            let at = tx.drop_point().map_or(Point::ORIGIN, |p| Point::new(p.x, p.y));
+            let (start, track) = Arrangement { app, tempo: app.project.tempo_map() }.drop_at(at, ui::modifiers(tx.mods()));
+            ui::send(app, tx, Message::Drop { paths: files.to_vec(), start, track }.into());
+        })
+        .accepts_extensions(crate::app::audio::EXTENSIONS)
+        .on_drop_move(|app: &mut App, p, _| app.ui.drop = Some(("playlist", Point::new(p.x, p.y))))
+        .on_drop_hover(|app: &mut App, over, _| if !over { app.ui.drop = None; });
     let mut editor = col().w_full().h_full().child(col().w_full().grow(1.0).min_h(0.0).child(canvas));
-    if app.project.playlist.clips.is_empty() && !matches!(app.ui.pointer, Some(("playlist", _))) {
+    if app.project.playlist.clips.is_empty() && app.ui.drop.is_none() && !matches!(app.ui.pointer, Some(("playlist", _))) {
         let brush = brush(app);
         let lines = vec![
             format!("Click a track to place {}.", source_name(app, brush)),
-            "Drop WAV files on the window to import audio.".to_string(),
+            "Drop WAV files on a track to place them there.".to_string(),
+            "Drag along the bar numbers to set a loop.".to_string(),
         ];
         let hint = super::empty_state("Empty song", &lines, Vec::new());
         return editor.child(hint.absolute(0.0, 0.0).w_full().h_full().inert());

@@ -1,6 +1,7 @@
 //! Drives `App::update` the way the UI does and checks the project.
 
 mod computer_keyboard;
+mod gestures;
 mod scan_tasks;
 
 use daw_engine::output::BitDepth;
@@ -708,7 +709,7 @@ fn save_open_and_export() {
     let mut app = app();
     let channel = app.project.channels[0].id;
     let pattern = app.selected_pattern;
-    let _ = app.update(crate::panels::channel_rack::Message::Step(channel, 0).into());
+    let _ = app.update(crate::panels::channel_rack::Message::Steps { id: channel, from: 0, to: 0, on: true }.into());
     let _ = app.update(list::Message::Add { start: 0, track: 0 }.into());
     let _ = app.update(list::Message::End.into());
     let _ = app.update(Message::Automate(Target::ChannelVolume(channel)));
@@ -2183,8 +2184,8 @@ fn painting_velocities_is_one_undo_step() {
         app.project.pattern(app.selected_pattern).unwrap().notes(app.selected_channel.unwrap()).iter().map(|n| n.velocity).collect()
     };
     let before = velocities(&app);
-    let _ = app.update(roll::Message::PaintVelocity { tick: 10.0, value: 0.25 }.into());
-    let _ = app.update(roll::Message::PaintVelocity { tick: 490.0, value: 0.5 }.into());
+    let _ = app.update(roll::Message::PaintVelocity { from: None, tick: 10.0, value: 0.25 }.into());
+    let _ = app.update(roll::Message::PaintVelocity { from: None, tick: 490.0, value: 0.5 }.into());
     let _ = app.update(Message::EndEdit);
     assert_eq!(velocities(&app), vec![0.25, 0.5]);
     assert_eq!(app.status, "velocity 50%");

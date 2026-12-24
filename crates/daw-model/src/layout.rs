@@ -313,6 +313,12 @@ impl Layout {
         true
     }
 
+    /// Exchange two tiles, wherever they are. Unknown tiles do nothing.
+    pub fn swap_tiles(&mut self, a: TileId, b: TileId) {
+        let leaves = self.leaves();
+        if a != b && leaves.contains(&a) && leaves.contains(&b) { swap_leaves(&mut self.root, a, b); }
+    }
+
     /// Grow (positive) or shrink the focused tile along the direction's axis by
     /// moving the nearest split edge on that side.
     pub fn resize(&mut self, direction: Direction, amount: f32) -> bool {
@@ -519,6 +525,17 @@ mod tests {
         let rects = layout.rects(Rect::UNIT);
         assert_eq!(rects[0].1, Rect { x: 0.0, y: 0.0, width: 0.5, height: 0.5 });
         assert_eq!(rects[2].1, Rect { x: 0.0, y: 0.5, width: 1.0, height: 0.5 });
+    }
+
+    #[test]
+    fn swapped_tiles_trade_places_and_keep_the_splits() {
+        let (mut layout, a, b, c) = three();
+        layout.swap_tiles(a, c);
+        assert_eq!(layout.leaves(), vec![c, b, a]);
+        assert_eq!(layout.panel(a), Panel::Playlist);
+        assert_eq!(layout.rects(Rect::UNIT)[2].1, Rect { x: 0.0, y: 0.5, width: 1.0, height: 0.5 });
+        layout.swap_tiles(b, TileId(99));
+        assert_eq!(layout.leaves(), vec![c, b, a]);
     }
 
     #[test]

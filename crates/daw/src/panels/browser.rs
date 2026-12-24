@@ -8,6 +8,7 @@ use daw_model::{ChannelId, InsertId, PluginFormat, Source};
 use daw_plugins::{PluginInfo, PluginKind};
 use rune::{Cursor, Drag as Gesture, El, Phase, Tx, col, el, row, text};
 
+use super::carry::{Item, Spot};
 use super::label;
 use crate::app::{App, Message as AppMessage};
 use crate::input::Point;
@@ -218,25 +219,32 @@ fn zone_key(zone: DropZone) -> String {
 }
 
 /// The drop zones named in an element path, outermost first.
-fn zones_in(path: &str) -> Vec<DropZone> {
+pub(super) fn zones_in(path: &str) -> Vec<DropZone> {
     path.split('/').filter_map(|segment| {
         let rest = segment.strip_prefix("drop-")?;
         if rest == "rack" { return Some(DropZone::Rack); }
-        if let Some(id) = rest.strip_prefix("ch-") { return Some(DropZone::Channel(ChannelId(id.parse().ok()?))); }
+        if let Some(id) = rest.strip_prefix("ch-").and_then(|id| id.split('-').next()) { return Some(DropZone::Channel(ChannelId(id.parse().ok()?))); }
         let id = rest.strip_prefix("ins-")?;
         let id = id.split('-').next()?;
         Some(DropZone::Insert(InsertId(id.parse().ok()?)))
     }).collect()
 }
 
-/// Make `content` a place to drop plugins, outlined while a drop would land
+/// Make `content` a place to drop plugins and what `carry` holds, outlined while a drop would land
 /// there. `part` tells two zones for the same target apart.
 pub fn zone(app: &App, zone: DropZone, content: El) -> El {
     zone_part(app, zone, "", content)
 }
 
 pub fn zone_part(app: &App, zone: DropZone, part: &str, content: El) -> El {
-    let lit = drop_target(app).is_some_and(|(z, _)| z == zone);
+    let carried = match super::carry::spot(app) {
+        Some(Spot::Onto(insert)) => zone == DropZone::Insert(insert),
+        Some(Spot::Place(Item::Channel(id))) => zone == DropZone::Channel(id),
+        // The pane beside the strips is not a place in their order.
+        Some(Spot::Place(Item::Insert(id))) => zone == DropZone::Insert(id) && part.is_empty(),
+        _ => false,
+    };
+    let lit = carried || drop_target(app).is_some_and(|(z, _)| z == zone);
     let key = if part.is_empty() { zone_key(zone) } else { format!("{}-{part}", zone_key(zone)) };
     let content = content.key(key);
     if lit { content.outline(1.5, -1.5, C.accent).fill(C.accent_soft) } else { content }

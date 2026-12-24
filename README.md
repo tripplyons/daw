@@ -26,11 +26,13 @@ cargo run --release
 
 The first build takes a few minutes. Debug builds also work (`cargo run`); the workspace compiles dependencies with optimizations so audio keeps up in either mode.
 
-Tempo edits apply when you press Enter or leave the BPM field.
+Tempo edits apply when you press Enter or leave the BPM field. You can also drag the "BPM" label up or down. Drag the clock sideways to move through the song, or double-click it to go to the start.
+
+The line along the bottom of the window says what the mouse does where it is, and shows the value of the slider you are moving. Turn it off with "mouse hints" in settings. While the song plays, the playlist, piano roll, and automation editor scroll to keep the playhead in view; "follow playhead" in settings turns that off.
 
 The transport separates playback, pattern selection, recording, and file actions. "Stop" returns to the start marker; "rewind" stops and moves the marker to the loop start or song start. The "file" menu contains new, open, save, import, and export actions.
 
-Panel headers keep common actions visible. "More", or a right-click on the header, opens the full toolset with the tile's focus, split, and close actions. Double-click a header to fill the window with that tile; "restore" brings the other tiles back. In a window narrower than 1000 points, one tile shows at a time and a row of tabs switches between them. Hover a control for its purpose and shortcuts. Settings has a saved UI scale from 75% to 200%.
+Panel headers keep common actions visible. "More", or a right-click on the header, opens the full toolset with the tile's focus, split, and close actions. Double-click a header to fill the window with that tile; "restore" brings the other tiles back. Drag a header onto another tile to swap the two, and double-click a divider to make both sides equal. In a window narrower than 1000 points, one tile shows at a time and a row of tabs switches between them. Hover a control for its purpose and shortcuts. Settings has a saved UI scale from 75% to 200%.
 
 Messages such as "saved" or "undo: changed pattern chords" appear for a few seconds in the bottom-right corner. Errors stay until you close them. When the browser adds a plugin to a panel that is not on screen, the message has a "show" button that opens that panel. Above the plugin list, the browser names the mixer insert that receives new effects.
 
@@ -86,7 +88,7 @@ Click a plugin in the browser panel to use it: an instrument gets a new channel 
 
 Audio clips play part of a WAV file at its own speed, without following tempo changes. Each file gets an audio channel in the channel rack, which sets its volume, pan, and mixer insert; double-click an audio clip to select its channel.
 
-- Import: press Cmd+I, click "+ audio" in the playlist toolbar, or drop WAV files on the window. The clip starts at the song start marker on the first free track.
+- Import: press Cmd+I, click "+ audio" in the playlist toolbar, or drop WAV files on the window. The clip starts at the song start marker on the first free track. Files dropped on the playlist land at the pointer instead, one track each, and files dropped on the channel rack become sampler channels.
 - Record: press Cmd+Shift+A or click "audio" in the recording row to arm the default input device, then play in song mode. Each stretch of playback becomes a take, written to the recordings folder and placed on the first free track. Saving the project embeds the take in the project file. Input latency is compensated. Click "audio" again to disarm. The app asks for microphone access the first time.
 - Edit: drag a clip's left or right edge to trim it, Alt-click to split it, Shift-drag to copy it, and Cmd+C, Cmd+V, and Cmd+D to copy, paste, and duplicate it. After an import or a take, the selected clip source is that file, so a click places the whole file again.
 
@@ -101,6 +103,10 @@ Select pattern or audio clips and click "consolidate", or press Cmd+Shift+C in t
 ## Patterns and unique clips
 
 Right-click the pattern picker and choose "clone pattern" to copy its notes into a new pattern. Select playlist clips and click "unique", or press Cmd+U in the playlist, to give each clip an independent source. Other instances keep their original pattern or automation envelope. Audio clips get independent channel settings and continue sharing the same WAV file. Placement and trims stay intact.
+
+## Moving channels, inserts, and effects
+
+Drag a channel by its name to reorder the rack, or drop it on a mixer insert to send it there. Drag a mixer strip by its name to reorder the inserts. Drag an effect by its grip to reorder the chain, or drop it on another strip to move it there. The place it would go lights up. Each drop is one undo step, and Escape cancels the drag.
 
 ## Mixer sends and sidechains
 
@@ -128,7 +134,7 @@ This mode starts off and uses physical QWERTY key positions in the main window. 
 
 ## Renaming
 
-Right-click a channel name, a mixer strip, or a playlist track name to open a menu with rename and delete; channels also have preview. Right-click the pattern picker in the top bar or the clip picker in the automation editor to rename a pattern or automation clip. Enter or clicking away saves the name, Escape cancels, and Cmd+Z undoes it. Right-click a playlist clip for open, duplicate, make unique, consolidate, mute, and delete actions. Right-clicking a selected clip keeps the selection so these actions can edit several clips. Shift+F10 opens the selected item's menu. Use Up/Down and Enter to choose menu entries, or Escape to dismiss.
+Right-click a channel name, a mixer strip, or a playlist track name to open a menu with rename and delete; channels also have preview. Double-clicking a mixer strip's name or a playlist track name goes straight to renaming. Right-click the pattern picker in the top bar or the clip picker in the automation editor to rename a pattern or automation clip. Enter or clicking away saves the name, Escape cancels, and Cmd+Z undoes it. Right-click a playlist clip for open, duplicate, make unique, consolidate, mute, and delete actions. Right-clicking a selected clip keeps the selection so these actions can edit several clips. Shift+F10 opens the selected item's menu. Use Up/Down and Enter to choose menu entries, or Escape to dismiss.
 
 ## Files
 
@@ -190,7 +196,7 @@ Cmd is the primary shortcut modifier on macOS. On Windows and Linux, Ctrl replac
 | Cmd+W | Close the focused tile |
 | Cmd+1 to Cmd+9 | Switch workspace |
 | Space | Play or stop |
-| Escape | Stop and rewind |
+| Escape | Cancel the current drag; otherwise stop and rewind |
 | Tab | Switch between pattern and song mode |
 | Cmd+Shift+G | Bind mode: the next control you touch gets an automation clip |
 | Cmd+R | Record automation |
@@ -199,6 +205,8 @@ Cmd is the primary shortcut modifier on macOS. On Windows and Linux, Ctrl replac
 | Cmd+Shift+M | Toggle computer-keyboard notes |
 | Cmd+U in playlist | Make selected clips unique |
 | Cmd+Shift+C in playlist | Consolidate selection to audio |
+| Arrows in playlist, piano roll, or automation | Move the selection |
+| Up/down in channel rack, left/right in mixer | Select the next channel or insert |
 | M in playlist | Mute or unmute selected clips |
 | Delete | Delete the selection in the focused panel |
 | Shift+F10 | Open the selected item's menu |
@@ -229,10 +237,21 @@ The piano roll, playlist, and automation editor follow FL Studio's mouse scheme,
 | Drag a playlist track name | Reorder the track and its clips at the highlighted line |
 | Click the playlist ruler | Move the start marker |
 | Drag the playlist ruler | Set the loop range; right-click the ruler to clear it |
+| Drag the bar under the loop range, or its ends | Move or resize the loop |
+| Drag down the playlist's mute buttons | Mute or unmute several tracks |
+| Drag to the edge of the panel | Scroll while dragging |
+| Middle-button drag | Pan |
+| Escape while dragging | Put everything back |
 
-In the automation editor, Shift+click also toggles a point, Alt+drag on a segment bends it, and Shift locks a drag to one axis.
+A selection dragged against the start of the song or the first track stops as a group, so its spacing stays the same.
 
-In the channel rack, click a channel name to select the channel, and double-click it to show or hide its plugin window. In the mixer, click S to solo only that insert, and click it again to turn solo off. Cmd+click S adds the insert to the soloed inserts or removes it.
+In the automation editor, click the ruler to move the song there. Shift+click also toggles a point, Alt+drag on a segment bends it, and Shift locks a drag to one axis.
+
+In the channel rack, click a channel name to select the channel, and double-click it to open its plugin window or synth controls. Drag across steps to turn them on or off. In the mixer, click S to solo only that insert, and click it again to turn solo off. Cmd+click S adds the insert to the soloed inserts or removes it.
+
+Sliders and faders move from where you grab them, without jumping to the pointer. Hold Shift for fine steps, hold Alt and scroll to nudge, double-click to reset, and right-click to automate.
+
+In an open dropdown, use the arrow keys, Home, and End, or type the first letter of a choice. Enter picks it and Escape closes the list.
 
 ## Scrolling
 
@@ -245,6 +264,8 @@ The piano roll, playlist, and automation editor share one scheme. Zooming keeps 
 | Cmd | Zoom time |
 | Alt | Zoom height: key height, track height, or the automation value range |
 | Alt+Shift over a note | Change the note's velocity |
+
+Pinch on a trackpad to zoom time. Each editor also has scroll bars, with buttons beside them to zoom in and out and to fit everything in view.
 
 The mixer strips scroll sideways with a plain scroll wheel.
 

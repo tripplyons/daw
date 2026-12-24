@@ -11,6 +11,9 @@ use daw_model::{ChannelId, Source};
 
 use super::App;
 
+/// Files that import as audio.
+pub const EXTENSIONS: &[&str] = &["wav", "wave"];
+
 impl App {
     /// Arm or disarm the microphone. While armed, every stretch of song
     /// playback records a take.
@@ -73,7 +76,7 @@ impl App {
         let start = take.start.max(0.0).round() as Ticks;
         let length = audio_ticks(&self.project.tempo_map(), start as f64, frames as f64 / f64::from(take.sample_rate));
         self.checkpoint();
-        self.add_audio(&path, start, length);
+        self.add_audio(&path, start, length, None);
         self.edited();
         Ok(Some(path))
     }
@@ -121,7 +124,7 @@ impl App {
         for clip in &mut self.project.playlist.clips {
             if clips.iter().any(|c| c.id == clip.id) { clip.muted = true; }
         }
-        let channel = self.add_audio(path, start, length);
+        let channel = self.add_audio(path, start, length, None);
         let audio = self.project.channel_mut(channel).expect("new channel");
         audio.volume = 1.0;
         audio.pan = 0.0;
@@ -139,10 +142,35 @@ impl App {
         let path = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let length = audio_ticks(&self.project.tempo_map(), start as f64, file_seconds(&path.to_string_lossy())?);
         self.checkpoint();
-        let channel = self.add_audio(&path, start, length);
+        let channel = self.add_audio(&path, start, length, None);
         self.edited();
         self.set_status(format!("imported {}", path.display()));
         Ok(channel)
+    }
+
+    /// Place dropped WAV files at `start`, each on its own track from `track`
+    /// down, as one undo step.
+    pub fn drop_audio(&mut self, paths: &[PathBuf], start: Ticks, track: usize) {
+        let tempo = self.project.tempo_map();
+        let mut files = Vec::new();
+        for path in paths {
+            let read = std::fs::canonicalize(path).map_err(|e| format!("could not read {}: {e}", path.display()))
+                .and_then(|path| Ok((audio_ticks(&tempo, start as f64, file_seconds(&path.to_string_lossy())?), path)));
+            match read {
+                Ok(file) => files.push(file),
+                Err(error) => self.set_status(error),
+            }
+        }
+        if files.is_empty() { return; }
+        self.checkpoint();
+        crate::panels::playlist::grow_tracks(self, track + files.len());
+        let names: Vec<_> = files.iter().map(|(_, p)| p.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect();
+        for (index, (length, path)) in files.into_iter().enumerate() {
+            self.add_audio(&path, start, length, Some(track + index));
+        }
+        self.edited();
+        // A file that could not be read keeps its error in view.
+        if names.len() == paths.len() { self.set_status(format!("imported {}", names.join(", "))); }
     }
 
     /// Length of an audio channel's whole file in seconds.
@@ -154,10 +182,11 @@ impl App {
         file_seconds(path).ok()
     }
 
-    fn add_audio(&mut self, path: &Path, start: Ticks, length: Ticks) -> ChannelId {
+    /// `track` is where the clip goes; `None` takes the first free one.
+    fn add_audio(&mut self, path: &Path, start: Ticks, length: Ticks, track: Option<usize>) -> ChannelId {
         let name = path.file_stem().unwrap_or_default().to_string_lossy();
         let channel = self.project.add_channel(&name, Source::Audio { path: path.to_string_lossy().into_owned() });
-        let track = self.project.free_track(start, start + length.max(1));
+        let track = track.unwrap_or_else(|| self.project.free_track(start, start + length.max(1)));
         self.project.add_audio_clip(track, start, channel, length);
         crate::panels::channel_rack::select(self, channel);
         self.playlist.brush = Some(daw_model::ClipSource::Audio(channel));

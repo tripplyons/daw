@@ -2,6 +2,7 @@
 
 pub mod automation;
 pub mod browser;
+pub mod carry;
 pub mod channel_rack;
 pub mod mixer;
 pub mod parameters;
@@ -61,7 +62,7 @@ pub fn action_hint(app: &App, action: Action) -> String {
         Action::ToggleBind => "Move a parameter to bind it to an automation clip",
         _ => binding.label,
     };
-    let chords: Vec<_> = app.keymap.chords(binding.id).iter().map(ToString::to_string).collect();
+    let chords: Vec<_> = app.keymap.chords(binding.id).iter().map(|chord| crate::keys::pretty(&chord.to_string())).collect();
     let label = sentence(label);
     if chords.is_empty() { return label; }
     format!("{label} ({})", chords.join(", "))

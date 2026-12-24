@@ -56,6 +56,27 @@ pub struct State {
     pub pointer: Option<(&'static str, input::Point)>,
     /// The canvas a drag started in, until the button is released.
     pub dragging: Option<&'static str>,
+    /// That drag, for scrolling at the canvas's edges.
+    pub held: Option<canvas::Held>,
+    /// The canvas view being dragged by a scroll bar or the middle button.
+    pub pan: Option<canvas::Pan>,
+    /// What the mouse does where it is, set while a canvas under it draws.
+    pub hint: RefCell<String>,
+    /// The drag across the channel rack's steps.
+    pub painting: Option<crate::panels::channel_rack::Painting>,
+    /// The slider being dragged.
+    pub slide: Option<widgets::Slide>,
+    /// The slider being scrolled; its edit ends once the wheel rests.
+    pub nudge: Option<widgets::Nudge>,
+    /// The tempo when a drag on its label began.
+    pub bpm: Option<f64>,
+    /// The clock when a drag on it began.
+    pub clock: Option<[f64; 3]>,
+    /// What was on screen at the last press. An element taken away under a
+    /// drag never hears its button come up.
+    pressed: Option<Shown>,
+    /// Audio files dragged over a canvas or panel, and where.
+    pub drop: Option<(&'static str, input::Point)>,
     /// Each canvas's state, such as the drag in progress.
     pub canvases: RefCell<HashMap<&'static str, Box<dyn Any>>>,
     /// Each canvas's size at the last layout.
@@ -71,7 +92,57 @@ pub struct State {
     shown: u64,
 }
 
+/// The parts of the workspace whose change takes elements away.
+#[derive(Debug, Clone, PartialEq)]
+struct Shown {
+    workspace: usize,
+    tiles: Vec<(daw_model::layout::TileId, daw_model::layout::Panel)>,
+    channels: Vec<daw_model::ChannelId>,
+    inserts: Vec<daw_model::InsertId>,
+    plugins: usize,
+}
+
+impl Shown {
+    fn now(app: &App) -> Self {
+        Shown {
+            workspace: app.project.workspaces.active,
+            tiles: app.tile_rects().into_iter().map(|(id, _)| (id, app.layout().panel(id))).collect(),
+            channels: app.project.channels.iter().map(|c| c.id).collect(),
+            inserts: app.project.mixer.inserts.iter().map(|i| i.id).collect(),
+            plugins: app.project.plugins.len(),
+        }
+    }
+
+    /// Whether everything that was shown before still is.
+    fn keeps(&self, before: &Shown) -> bool {
+        self.workspace == before.workspace && self.plugins >= before.plugins
+            && before.tiles.iter().all(|t| self.tiles.contains(t))
+            && before.channels.iter().all(|c| self.channels.contains(c))
+            && before.inserts.iter().all(|i| self.inserts.contains(i))
+    }
+}
+
+/// Cancel the drag in progress when what it holds is gone from the screen.
+fn drop_lost_drags(app: &mut App, tx: &mut Tx) -> bool {
+    let busy = app.ui.gesturing() || app.ui.pan.is_some() || app.ui.clock.is_some() || app.follows_pointer();
+    if !busy { return false; }
+    if app.ui.pressed.as_ref().is_none_or(|before| Shown::now(app).keeps(before)) { return false; }
+    canvas::cancel(app, tx);
+    app.ui.slide = None;
+    app.ui.painting = None;
+    app.ui.bpm = None;
+    app.ui.clock = None;
+    app.drop_drags();
+    send(app, tx, Message::CancelEdit);
+    true
+}
+
 impl State {
+    /// Whether a drag that edits the project is in progress.
+    pub fn gesturing(&self) -> bool {
+        self.held.is_some() || self.slide.is_some() || self.painting.is_some() || self.bpm.is_some()
+    }
+
     /// The editor for a field, created on first use.
     pub fn field(&mut self, key: &'static str) -> &mut TextEdit {
         self.fields.get_mut().entry(key).or_insert_with(|| TextEdit::new(""))
@@ -173,7 +244,9 @@ pub fn on<M: Into<Message> + Clone + 'static>(message: M) -> impl Fn(&mut App, &
 
 /// A press anywhere: focus the tile under the pointer.
 pub fn touch(app: &mut App) {
+    widgets::end_nudge(app);
     let _ = app.update(Message::MousePressed);
+    app.ui.pressed = Some(Shown::now(app));
 }
 
 /// Before each frame: take background messages, advance the transport
@@ -194,7 +267,7 @@ fn poll(app: &mut App, _clock: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     let now = Instant::now();
-    let interval = if app.playing { Duration::from_millis(16) } else { Duration::from_millis(33) };
+    let interval = if app.playing || canvas::held(app) { Duration::from_millis(16) } else { Duration::from_millis(33) };
     if app.ui.last_tick.is_none_or(|t| now - t >= interval) {
         app.ui.last_tick = Some(now);
         send(app, tx, Message::Tick);
@@ -204,20 +277,20 @@ fn poll(app: &mut App, _clock: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
+    changed |= drop_lost_drags(app, tx);
+    changed |= canvas::poll(app, tx);
+    if app.ui.nudge.as_ref().is_some_and(|n| n.rested()) { widgets::end_nudge(app); }
     tx.wake_after(interval);
     changed
 }
 
 /// Window keys after focused fields and controls had their turn.
 fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
+    widgets::end_nudge(app);
     let typing = app.ui.field_focused();
     let modifiers = modifiers(event.mods);
     app.ui.modifiers = modifiers;
-    // Escape closes the open dropdown first.
-    if app.ui.dropdown.is_some() && matches!(event.key, rune::Key::Escape) {
-        app.ui.dropdown = None;
-        return true;
-    }
+    if widgets::dropdown_key(app, &event.key, tx) { return true; }
     let code = tx.physical_key().and_then(input::code_from_rune).or_else(|| code_for(&event.key));
     let key = logical(&event.key);
     let text = match &event.key {
@@ -337,6 +410,7 @@ fn view(app: &App, cx: &mut rune::Cx<App>) -> El {
     cx.titlebar_height(crate::app::TRANSPORT_HEIGHT * scale);
     app.ui.chrome_inset.set(cx.chrome_insets().leading / scale);
     app.ui.shown_fields.borrow_mut().clear();
+    app.ui.hint.borrow_mut().clear();
     let root = app.root();
     let shown = app.ui.shown_fields.borrow();
     for (key, field) in app.ui.fields.borrow_mut().iter_mut() {
@@ -386,7 +460,10 @@ const SCENES: &[(&str, Scene)] = &[
         let _ = crate::palette::open(app);
     }),
     ("mixer", |app| crate::app::scenes::mixer(app)),
-    ("compact", |app| crate::app::scenes::demo(app)),
+    ("compact", |app| {
+        crate::app::scenes::demo(app);
+        app.window = crate::input::Size::new(900.0, 620.0);
+    }),
     ("empty", |_| {}),
 ];
 
@@ -410,6 +487,7 @@ pub fn run(headless: bool) -> Result<(), String> {
     let app = rune::App::new(spec)
         .titlebar(rune::Titlebar::new(crate::app::TRANSPORT_HEIGHT))
         .keep_running()
+        .on_modifiers(|app, mods, tx| canvas::modifiers_changed(app, tx, modifiers(mods)))
         .on_close(|app, tx| {
             // Closing asks to save unsaved changes first; the window comes
             // back while the question is open.
@@ -452,9 +530,11 @@ pub fn root(app: &App, content: El) -> El {
         })
         .on_pointer_move_local(move |app: &mut App, p, tx| {
             let point = input::Point::new(p.window_x / scale, p.window_y / scale);
+            let panel = app.hovered_panel();
             send(app, tx, Message::MouseMoved(point));
-            // Only drags draw at the pointer; other moves need no new view.
-            if !app.follows_pointer() { tx.live_only(); }
+            // Only drags draw at the pointer, and the hint line follows the
+            // panel under it; other moves need no new view.
+            if !app.follows_pointer() && app.hovered_panel() == panel { tx.live_only(); }
         })
         .on_press_tx(|app: &mut App, tx: &mut Tx| {
             // A click on empty space focuses its tile and leaves text fields.

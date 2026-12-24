@@ -8,7 +8,8 @@
 //! axis. Keys 1-6 set the shape of the selected points, arrows nudge, Delete
 //! and Cmd A/C/V/D edit the selection.
 //! The draw tool paints a curve and the line tool replaces a range with a ramp.
-//! Clicking or dragging in the ruler sets where the clip ends.
+//! Clicking in the ruler plays the song from there, where the playlist has
+//! the clip; dragging the handle at the clip end changes its length.
 
 use std::collections::HashMap;
 
@@ -159,7 +160,15 @@ pub enum Message {
     LfoRate(LfoRate),
     Lfo,
     Bars(u64),
-    /// Drag in the ruler: move the clip end to this tick, rounded to a bar.
+    /// Start the view at a tick, a value below the top, or both.
+    Show { scroll: Option<f64>, top: Option<f64> },
+    /// Show the whole clip and the full value range.
+    Fit,
+    /// Click in the ruler: move the song to this spot of the clip.
+    Seek(f64),
+    /// Escape during a drag: put the points back.
+    Cancel,
+    /// Drag of the end handle: move the clip end to this tick, rounded to a bar.
     ClipEnd(f64),
     Add { time: f64, value: f32, bypass: bool },
     Begin { index: usize, additive: bool },
@@ -308,9 +317,41 @@ pub fn update(app: &mut App, message: Message) {
                 app.edited();
             }
         }
+        Message::Show { scroll, top } => {
+            if let Some(scroll) = scroll { app.automation.time.scroll = scroll.max(0.0); }
+            if let Some(top) = top {
+                let (high, span) = (1.0 - top as f32, app.automation.values.span());
+                app.automation.values = ValueRange { low: high - span, high }.clamped();
+            }
+        }
+        Message::Fit => {
+            let length = app.automation.clip.and_then(|id| app.project.automation_clip(id)).map(|c| c.length);
+            let width = app.ui.sizes.borrow().get("automation").map(|s| s.width);
+            if let (Some(length), Some(width)) = (length, width) {
+                app.automation.time = TimeView::fit(length as f64, width - editor::AXIS_WIDTH - 12.0);
+            }
+            app.automation.values = ValueRange::FULL;
+        }
+        Message::Seek(tick) => {
+            let Some(clip) = instance(app) else {
+                app.set_status("place this clip in the playlist to play from here");
+                return;
+            };
+            let length = app.automation.clip.and_then(|id| app.project.automation_clip(id)).map_or(1, |a| a.length.max(1));
+            // The clip can start part way into the envelope.
+            let into = (tick.max(0.0) as Ticks + length - clip.offset % length) % length;
+            super::playlist::update(app, super::playlist::Message::Seek((clip.start + into) as f64));
+        }
+        Message::Cancel => {
+            if app.automation.drag_changed {
+                let (selected, count) = (app.automation.selected.clone(), points(app).len());
+                if app.revert_edit() && points(app).len() == count { app.automation.selected = selected; }
+            }
+            app.automation.cancel_drag();
+        }
         Message::Add { time, value, bypass } => {
             let Some(_) = app.automation.clip else { return };
-            app.checkpoint();
+            app.checkpoint_drag();
             let existing = points(app).to_vec();
             let context = snap_context(app, &existing, ticks_per_px(app));
             let (time, value) = if bypass {
@@ -366,8 +407,11 @@ pub fn update(app: &mut App, message: Message) {
                 let value = if value == 0.0 { primary.value } else { context.snap_value(raw_value) };
                 (time, value)
             };
-            let dt = time as i64 - primary.time as i64;
-            let dv = new_value - primary.value;
+            // At an edge the whole group stops, so the points keep their distances.
+            let group = originals.iter().map(|(_, p)| p);
+            let dt = (time as i64 - primary.time as i64).max(-(group.clone().map(|p| p.time).min().unwrap_or(0) as i64));
+            let (low, high) = group.fold((1.0f32, 0.0f32), |(low, high), p| (low.min(p.value), high.max(p.value)));
+            let dv = (new_value - primary.value).clamp(-low, 1.0 - high);
             let mut changed = Vec::new();
             for (index, original) in originals {
                 let point = EnvPoint { time: (original.time as i64 + dt).max(0) as Ticks,
@@ -375,7 +419,7 @@ pub fn update(app: &mut App, message: Message) {
                 if points(app).get(index).is_some_and(|old| *old != point) { changed.push((index, point)); }
             }
             if changed.is_empty() { return; }
-            if !app.automation.drag_changed { app.checkpoint(); }
+            if !app.automation.drag_changed { app.checkpoint_drag(); }
             app.automation.drag_changed = true;
             if let Some(points) = points_mut(app) { for (index, point) in changed { points[index] = point; } }
             app.edited();
@@ -407,7 +451,7 @@ pub fn update(app: &mut App, message: Message) {
             let point = EnvPoint { shape: if old.shape.uses_tension() { old.shape } else { Shape::Curve },
                 tension: tension.clamp(-1.0, 1.0), ..old };
             if old == point { return; }
-            if !app.automation.drag_changed { app.checkpoint(); }
+            if !app.automation.drag_changed { app.checkpoint_drag(); }
             app.automation.drag_changed = true;
             if let Some(points) = points_mut(app) { points[index] = point; }
             app.edited();
@@ -492,6 +536,24 @@ fn apply_lfo(app: &mut App) {
     app.checkpoint();
     replace(app, start, end, new);
     app.edited();
+}
+
+/// Where the playlist plays the open clip: the instance under the playhead,
+/// or else the first one.
+fn instance(app: &App) -> Option<daw_model::Clip> {
+    let id = app.automation.clip?;
+    let instances = || app.project.playlist.clips.iter().filter(|c| c.source == ClipSource::Automation(id));
+    let at = app.position;
+    instances().find(|c| (c.start as f64) <= at && at < c.end() as f64).or_else(|| instances().min_by_key(|c| c.start)).cloned()
+}
+
+/// Keep the playhead in view while it plays through the open clip.
+pub fn follow(app: &mut App, before: f64) {
+    let Some(clip) = instance(app).filter(|c| (c.start as f64) <= app.position && app.position < c.end() as f64) else { return };
+    let Some(width) = app.ui.sizes.borrow().get("automation").map(|s| s.width) else { return };
+    let length = app.automation.clip.and_then(|id| app.project.automation_clip(id)).map_or(1, |a| a.length.max(1)) as f64;
+    let into = |at: f64| (at - clip.start as f64 + clip.offset as f64).rem_euclid(length);
+    if let Some(view) = app.automation.time.follow(width - editor::AXIS_WIDTH, into(before), into(app.position)) { app.automation.time = view; }
 }
 
 /// Record a parameter movement into its automation clip at the playhead.
@@ -673,6 +735,7 @@ pub fn toolbar(app: &App) -> El {
         .child(pick_sized("lfo-rate", LfoRate::CHOICES.to_vec(), Some(state.lfo_rate), "Rate", 0.0, |r| Message::LfoRate(r).into()))
         .child(super::help(tool("Apply LFO", Message::Lfo.into()), "Fill the clip with a repeating wave"));
     super::bar(vec![
+        super::help(tool("Fit", Message::Fit.into()), "Zoom to show the whole clip"),
         clip_picker(app, "Clip"),
         touched_picker(app),
         tools(app),
@@ -687,7 +750,7 @@ pub fn toolbar(app: &App) -> El {
 pub fn view(app: &App, _focused: bool) -> El {
     if app.automation.clip.and_then(|id| app.project.automation_clip(id)).is_none() {
         let lines = vec![
-            "Right-click a knob or fader and choose Automate.".to_string(),
+            "Right-click a slider or fader to automate it.".to_string(),
             "Or turn on Bind and move any parameter.".to_string(),
         ];
         let mut actions = vec![super::action(app, "Bind", crate::keys::Action::ToggleBind, Some(app.bind_mode))];

@@ -14,7 +14,7 @@ use crate::app::{App, Message as AppMessage};
 use crate::panels::timeline::{self, Edge, Pick, RULER_HEIGHT, Wheel};
 use crate::theme;
 
-const KEYS_WIDTH: f32 = 40.0;
+pub const KEYS_WIDTH: f32 = 40.0;
 const EDGE: f32 = 5.0;
 /// Height of the velocity lane at the bottom of the roll.
 const LANE: f32 = 56.0;
@@ -31,13 +31,14 @@ pub(super) struct Roll<'a> {
 enum Drag {
     Notes { tick: f64, key: i32 },
     Draw { start: Ticks, down_x: f32, sizing: bool },
-    Box { from: Point, to: Point, additive: bool },
+    /// From a tick and a row, so the corner stays put while the view scrolls.
+    Box { from: (f64, f32), to: Point, additive: bool },
     /// Moving the pattern end in the ruler.
     End,
     /// Moving the start marker in the ruler; it is set on release.
     Seek { tick: f64 },
-    /// Painting velocities in the velocity lane.
-    Velocity,
+    /// Painting velocities in the velocity lane, from the last point painted.
+    Velocity { last: (f64, f32) },
     /// Playing and selecting keys along the keyboard, from the pressed key.
     Keys { from: i32, last: i32, additive: bool },
 }
@@ -77,7 +78,16 @@ impl Roll<'_> {
     }
 
     fn key_y(&self, key: i32) -> f32 {
-        RULER_HEIGHT + (self.state().top_key - key) as f32 * self.state().key_height
+        self.row_y((127 - key) as f32)
+    }
+
+    /// A height as keys below the highest one, and back.
+    fn row_at(&self, y: f32) -> f32 {
+        (127 - self.state().top_key) as f32 + (y - RULER_HEIGHT) / self.state().key_height
+    }
+
+    fn row_y(&self, row: f32) -> f32 {
+        RULER_HEIGHT + (row - (127 - self.state().top_key) as f32) * self.state().key_height
     }
 
     fn tick_at(&self, x: f32) -> f64 {
@@ -122,9 +132,8 @@ impl Roll<'_> {
     }
 
     /// The tick and velocity a point in the lane stands for.
-    fn velocity_at(&self, p: Point, height: f32) -> Message {
-        let value = ((height - 4.0 - p.y) / (LANE - 10.0)).clamp(0.01, 1.0);
-        Message::PaintVelocity { tick: self.tick_at(p.x), value }
+    fn velocity_at(&self, p: Point, height: f32) -> (f64, f32) {
+        (self.tick_at(p.x), ((height - 4.0 - p.y) / (LANE - 10.0)).clamp(0.01, 1.0))
     }
 
     /// The note under `p`, and the edge when `p` is on one. Only notes wide
@@ -196,8 +205,9 @@ impl canvas::Program for Roll<'_> {
                     && p.y >= top
                 {
                     if p.x < KEYS_WIDTH || *button != Button::Left { return Some(canvas::Action::capture()); }
-                    state.drag = Some(Drag::Velocity);
-                    return publish(self.velocity_at(p, bounds.height));
+                    let (tick, value) = self.velocity_at(p, bounds.height);
+                    state.drag = Some(Drag::Velocity { last: (tick, value) });
+                    return publish(Message::PaintVelocity { from: None, tick, value });
                 }
                 let key = self.key_at(p.y).clamp(0, 127);
                 let modifiers = state.modifiers;
@@ -214,7 +224,7 @@ impl canvas::Program for Roll<'_> {
                         publish(Message::Begin { index, edge, pick: Pick::from_modifiers(modifiers, edge.is_some()) })
                     }
                     (Button::Left, None) if timeline::box_select(modifiers) => {
-                        state.drag = Some(Drag::Box { from: p, to: p, additive: modifiers.shift() });
+                        state.drag = Some(Drag::Box { from: (tick, self.row_at(p.y)), to: p, additive: modifiers.shift() });
                         Some(canvas::Action::request_redraw().and_capture())
                     }
                     (Button::Left, None) if !modifiers.shift() && let Some(channel) = self.ghost_at(p) => publish(Message::Channel(channel)),
@@ -225,7 +235,6 @@ impl canvas::Program for Roll<'_> {
                     }
                     (Button::Right, Some((index, _))) => publish(Message::Delete(index)),
                     (Button::Right, None) => Some(canvas::Action::capture()),
-                    _ => None,
                 }
             }
             canvas::Event::Mouse(MouseEvent::CursorMoved { .. }) => {
@@ -262,20 +271,30 @@ impl canvas::Program for Roll<'_> {
                         *tick = self.tick_at(p.x);
                         Some(canvas::Action::request_redraw())
                     }
-                    Drag::Velocity => publish(self.velocity_at(p, bounds.height)),
+                    Drag::Velocity { last } => {
+                        let (tick, value) = self.velocity_at(p, bounds.height);
+                        let from = Some(std::mem::replace(last, (tick, value)));
+                        publish(Message::PaintVelocity { from, tick, value })
+                    }
                 }
             }
             canvas::Event::Mouse(MouseEvent::ButtonReleased(_)) => match state.drag.take()? {
                 Drag::Notes { .. } | Drag::Draw { .. } => publish(Message::End),
                 Drag::End => Some(canvas::Action::publish(AppMessage::EndEdit).and_capture()),
                 Drag::Seek { tick } => publish(Message::Seek(tick)),
-                Drag::Velocity => Some(canvas::Action::publish(AppMessage::EndEdit).and_capture()),
+                Drag::Velocity { .. } => Some(canvas::Action::publish(AppMessage::EndEdit).and_capture()),
                 Drag::Keys { .. } => publish(Message::KeysReleased),
                 Drag::Box { from, to, additive } => publish(Message::BoxSelect {
-                    from: (self.tick_at(from.x), self.key_at(from.y)),
+                    from: (from.0, 127 - from.1.floor() as i32),
                     to: (self.tick_at(to.x), self.key_at(to.y)),
                     additive,
                 }),
+            },
+            canvas::Event::Mouse(MouseEvent::Cancelled) => match state.drag.take()? {
+                Drag::Notes { .. } | Drag::Draw { .. } => publish(Message::Cancel),
+                Drag::End | Drag::Velocity { .. } => Some(canvas::Action::publish(AppMessage::CancelEdit)),
+                Drag::Keys { .. } => publish(Message::KeysReleased),
+                Drag::Seek { .. } | Drag::Box { .. } => Some(canvas::Action::request_redraw()),
             },
             canvas::Event::Mouse(MouseEvent::WheelScrolled { delta }) => {
                 let p = cursor.position_in(bounds)?;
@@ -370,10 +389,7 @@ impl canvas::Program for Roll<'_> {
         }
 
         if let Some(Drag::Box { from, to, .. }) = state.drag {
-            let top_left = Point::new(from.x.min(to.x), from.y.min(to.y));
-            let box_size = Size::new((from.x - to.x).abs(), (from.y - to.y).abs());
-            frame.fill_rectangle(top_left, box_size, Color { a: 0.08, ..theme::BRIGHT });
-            frame.stroke_rectangle(top_left, box_size, canvas::Stroke::default().with_color(theme::TEXT_DIM).with_width(1.0));
+            timeline::draw_box(frame, Point::new(KEYS_WIDTH + roll.time.x(from.0), self.row_y(from.1)), to);
         }
 
         if let (Some(channel), Some(p)) = (hovered_ghost, point)
@@ -430,7 +446,8 @@ impl canvas::Program for Roll<'_> {
         if let Some(pattern) = app.project.pattern(app.selected_pattern) {
             let x = KEYS_WIDTH + roll.time.x(pattern.length as f64).round();
             if x >= KEYS_WIDTH && x < size.width {
-                frame.fill_rectangle(Point::new(x - 1.0, 0.0), Size::new(2.0, RULER_HEIGHT), theme::TEXT_DIM);
+                let lit = matches!(state.drag, Some(Drag::End)) || state.drag.is_none() && cursor.position_in(bounds).is_some_and(|p| p.y < RULER_HEIGHT && self.near_end(p.x));
+                timeline::draw_end_handle(frame, x, lit);
             }
         }
         frame.fill_rectangle(Point::ORIGIN, Size::new(KEYS_WIDTH, RULER_HEIGHT), theme::HEADER);
@@ -458,7 +475,7 @@ impl canvas::Program for Roll<'_> {
         match (state.drag, self.hit(p)) {
             (Some(Drag::Notes { .. }), _) => mouse::Interaction::Grabbing,
             (Some(Drag::End | Drag::Draw { .. }), _) => mouse::Interaction::ResizingHorizontally,
-            (Some(Drag::Velocity), _) => mouse::Interaction::ResizingVertically,
+            (Some(Drag::Velocity { .. }), _) => mouse::Interaction::ResizingVertically,
             _ if p.x >= KEYS_WIDTH && Self::lane_top(bounds.height).is_some_and(|top| p.y >= top) => mouse::Interaction::ResizingVertically,
             _ if p.y < RULER_HEIGHT && p.x >= KEYS_WIDTH && self.near_end(p.x) => mouse::Interaction::ResizingHorizontally,
             (_, Some((_, Some(_)))) => mouse::Interaction::ResizingHorizontally,
@@ -468,6 +485,96 @@ impl canvas::Program for Roll<'_> {
             _ if p.x >= KEYS_WIDTH && p.y >= RULER_HEIGHT => mouse::Interaction::Crosshair,
             _ => mouse::Interaction::default(),
         }
+    }
+
+    fn axes(&self, bounds: Rectangle) -> [canvas::Axis; 2] {
+        let roll = self.state();
+        let bar = self.app.project.signature.ticks_per_bar();
+        let length = self.app.project.pattern(self.app.selected_pattern).map_or(bar, |p| p.length);
+        let bottom = Self::lane_top(bounds.height).unwrap_or(bounds.height);
+        let (width, height) = (bounds.width - KEYS_WIDTH, bottom - RULER_HEIGHT);
+        [
+            // Some room past the end, to make the pattern longer.
+            canvas::Axis::new(roll.time.scroll, roll.time.ticks(width.max(1.0)), (length + bar) as f64, KEYS_WIDTH, width, false),
+            canvas::Axis::new(f64::from(127 - roll.top_key), f64::from((height / roll.key_height).max(1.0)), 128.0, RULER_HEIGHT, height, true),
+        ]
+    }
+
+    fn show(&self, x: Option<f64>, y: Option<f64>) -> AppMessage {
+        Message::Show { scroll: x, top: y }.into()
+    }
+
+    fn zoom(&self, steps: [f32; 2], at: Point, _: Rectangle) -> AppMessage {
+        if steps[1] != 0.0 { return Message::ZoomKeys { steps: steps[1], y: at.y }.into(); }
+        Message::View(self.state().time.zoom(steps[0], at.x - KEYS_WIDTH)).into()
+    }
+
+    fn fit(&self) -> AppMessage {
+        Message::Fit.into()
+    }
+
+    fn edge_scroll(&self, state: &CanvasState) -> [bool; 2] {
+        match state.drag {
+            Some(Drag::Notes { .. } | Drag::Box { .. }) => [true, true],
+            Some(Drag::Draw { .. } | Drag::End | Drag::Seek { .. } | Drag::Velocity { .. }) => [true, false],
+            Some(Drag::Keys { .. }) => [false, true],
+            None => [false, false],
+        }
+    }
+
+    fn hint(&self, state: &CanvasState, bounds: Rectangle, cursor: mouse::Cursor) -> String {
+        let command = timeline::COMMAND;
+        if let Some(drag) = state.drag {
+            return match drag {
+                Drag::Notes { .. } => "Hold Alt to move off the grid · Escape puts it back",
+                Drag::Draw { .. } => "Drag right to make the note longer · Alt ignores the grid · Escape cancels",
+                Drag::Box { .. } => "Release to select the notes in the box · Escape cancels",
+                Drag::End => "Drag to change the pattern length · Escape cancels",
+                Drag::Seek { .. } => "Release to start playing the pattern here",
+                Drag::Velocity { .. } => "Drag across notes to paint their velocity · Escape cancels",
+                Drag::Keys { .. } => "Drag to select the notes on these keys",
+            }.into();
+        }
+        let Some(p) = cursor.position_in(bounds) else { return String::new() };
+        if p.y < RULER_HEIGHT {
+            return if p.x < KEYS_WIDTH { String::new() }
+                else if self.near_end(p.x) { "Drag to change the pattern length".into() }
+                else { "Click to set where the pattern starts playing · Drag the line at the end to change the length".into() };
+        }
+        if Self::lane_top(bounds.height).is_some_and(|top| p.y >= top) {
+            return "Drag across notes to paint their velocity".into();
+        }
+        if p.x < KEYS_WIDTH { return "Click to hear a key and select its notes · Drag to select a range of keys".into(); }
+        let modifiers = self.app.ui.modifiers;
+        match self.hit(p) {
+            Some(_) if modifiers.command() => "Click to add the note to the selection or remove it".into(),
+            Some(_) if modifiers.shift() && modifiers.alt() => "Scroll to change the velocity".into(),
+            Some((_, None)) if modifiers.shift() => "Drag to copy the selected notes".into(),
+            Some((_, Some(_))) => "Drag to change the length · Right-click to delete".into(),
+            Some((_, None)) => "Drag to move · Shift+drag to copy · Right-click to delete · Arrow keys nudge".into(),
+            None if modifiers.command() => "Drag to select notes".into(),
+            None if !modifiers.shift() && self.ghost_at(p).is_some() => "Click to edit this channel · Shift+click to place a note over it".into(),
+            None => format!("Click to place a note, drag to set its length · {command}+drag to select · Alt ignores the grid"),
+        }
+    }
+}
+
+/// How many keys show, once the roll has been laid out.
+pub(super) fn rows(app: &App) -> Option<f32> {
+    let size = app.ui.sizes.borrow().get("piano-roll").copied()?;
+    let bottom = Roll::lane_top(size.height).unwrap_or(size.height);
+    Some(((bottom - RULER_HEIGHT) / app.piano_roll.key_height).max(1.0))
+}
+
+/// Show the whole pattern, with this channel's notes in the middle.
+pub(super) fn fit(app: &mut App) {
+    let Some(size) = app.ui.sizes.borrow().get("piano-roll").copied() else { return };
+    let Some(length) = app.project.pattern(app.selected_pattern).map(|p| p.length) else { return };
+    // The end handle stays in reach.
+    app.piano_roll.time = timeline::TimeView::fit(length as f64, size.width - KEYS_WIDTH - 12.0);
+    let keys = notes(app).iter().map(|n| i32::from(n.key));
+    if let (Some(low), Some(high), Some(rows)) = (keys.clone().min(), keys.max(), rows(app)) {
+        app.piano_roll.top_key = ((low + high) / 2 + rows as i32 / 2).clamp((rows as i32 - 1).clamp(0, 127), 127);
     }
 }
 

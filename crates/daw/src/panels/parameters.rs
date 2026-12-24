@@ -74,12 +74,7 @@ pub fn toolbar(app: &App) -> El {
 
 /// A name, a slider, and the value as the plugin shows it.
 fn param_row(name: String, value: f32, shown: String, steps: u32, on_change: impl Fn(f32) -> AppMessage + 'static, target: Option<Target>) -> El {
-    // Stepped parameters snap to their steps.
-    let on_change = move |v: f32| {
-        let v = if steps > 0 { (v * steps as f32).round() / steps as f32 } else { v };
-        on_change(v)
-    };
-    let mut slider = Slider::new(value, (0.0, 1.0)).width(160.0).color(C.accent);
+    let mut slider = Slider::new(value, (0.0, 1.0)).steps(steps).width(160.0).color(C.accent);
     if let Some(target) = target {
         slider = slider.on_secondary(AppMessage::Automate(target)).help(format!("{name}: {shown}\nRight-click to automate"));
     }
@@ -89,7 +84,7 @@ fn param_row(name: String, value: f32, shown: String, steps: u32, on_change: imp
         .child(text(shown).font(theme::NUMBER).color(C.text).single_line().truncate().w(72.0))
 }
 
-fn synth_view(app: &App, id: ChannelId, params: SynthParams) -> El {
+pub fn synth_view(app: &App, id: ChannelId, params: SynthParams) -> El {
     let waveforms = [(Waveform::Sine, "Sine"), (Waveform::Saw, "Saw"), (Waveform::Square, "Square")];
     let shape = widgets::segmented(waveforms.iter().map(|&(w, name)| {
         (name.to_string(), w == params.waveform, Message::Synth(id, SynthParams { waveform: w, ..params }).into(), String::new())

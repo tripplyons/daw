@@ -91,6 +91,17 @@ pub struct Snapshot {
 #[derive(Default)]
 pub struct State {
     gestures: HashMap<InstanceId, Gesture>,
+    /// How many checkpoints there have been, to tell whose is on top.
+    count: u64,
+    drag: Option<Reversal>,
+}
+
+/// What it takes to cancel a drag as if it never began.
+struct Reversal {
+    /// The count at the drag's own checkpoint.
+    count: u64,
+    dirty: bool,
+    redo: Vec<Snapshot>,
 }
 
 struct Gesture {
@@ -112,6 +123,7 @@ impl App {
     fn push_checkpoint(&mut self, snapshot: Snapshot) {
         self.undo.push(snapshot);
         if self.undo.len() > UNDO_LIMIT { self.undo.remove(0); }
+        self.history.count += 1;
         self.redo.clear();
         self.dirty = true;
     }
@@ -120,6 +132,13 @@ impl App {
         self.finish_plugin_edits();
         let snapshot = self.snapshot(None);
         self.push_checkpoint(snapshot);
+    }
+
+    /// Checkpoint at the start of a drag that Escape can cancel.
+    pub fn checkpoint_drag(&mut self) {
+        let (dirty, redo) = (self.dirty, std::mem::take(&mut self.redo));
+        self.checkpoint();
+        self.history.drag = Some(Reversal { count: self.history.count, dirty, redo });
     }
 
     pub fn checkpoint_parameter(&mut self, target: Target) {
@@ -131,6 +150,26 @@ impl App {
     pub(super) fn finish_edit(&mut self) {
         if self.editing { self.session.store_states(&mut self.project); }
         self.editing = false;
+    }
+
+    /// Take back the drag in progress when Escape cancels it, leaving
+    /// nothing to redo and the project as saved as it was. When something
+    /// else changed the project meanwhile, such as a recorded note, the drag
+    /// stays instead, for undo to deal with. Returns whether it was taken back.
+    pub fn revert_edit(&mut self) -> bool {
+        self.finish_edit();
+        self.finish_plugin_edits();
+        let Some(drag) = self.history.drag.take().filter(|d| d.count == self.history.count) else { return false };
+        let Some(before) = self.undo.pop() else { return false };
+        self.restore(before);
+        self.dirty = drag.dirty;
+        self.redo = drag.redo;
+        true
+    }
+
+    /// The project on disk is not the one from before the drag any more.
+    pub(super) fn saved_during_drag(&mut self) {
+        if let Some(drag) = &mut self.history.drag { drag.dirty = true; }
     }
 
     pub(super) fn plugin_touch(&mut self, id: InstanceId, touch: Touch) {

@@ -28,6 +28,8 @@ pub enum Item {
     Tools(TileId),
     Files,
     PatternTools,
+    /// A built-in synth's sliders, from a double click on its channel.
+    Synth(ChannelId),
 }
 
 #[derive(Debug)]
@@ -47,6 +49,8 @@ pub enum Message {
     Move(i32),
     Activate,
     Rename,
+    /// Rename an item at the cursor, from a double click on its name.
+    OpenRename(Item),
     Input(String),
     /// Enter, or a click outside the menu: close it, keeping a typed name.
     /// Escape closes it without renaming.
@@ -68,7 +72,7 @@ fn name(project: &Project, item: Item) -> Option<&str> {
         Item::Automation(id) => project.automation_clip(id).map(|a| a.name.as_str()),
         Item::Track(index) => project.playlist.tracks.get(index).map(|t| t.name.as_str()),
         Item::Insert(id) => project.mixer.insert(id).map(|i| i.name.as_str()),
-        Item::Clip(_) | Item::Tile(_) | Item::Tools(_) | Item::Files | Item::PatternTools => None,
+        Item::Clip(_) | Item::Tile(_) | Item::Tools(_) | Item::Files | Item::PatternTools | Item::Synth(_) => None,
     }
 }
 
@@ -79,14 +83,22 @@ fn name_mut(project: &mut Project, item: Item) -> Option<&mut String> {
         Item::Automation(id) => project.automation_clip_mut(id).map(|a| &mut a.name),
         Item::Track(index) => project.playlist.tracks.get_mut(index).map(|t| &mut t.name),
         Item::Insert(id) => project.mixer.insert_mut(id).map(|i| &mut i.name),
-        Item::Clip(_) | Item::Tile(_) | Item::Tools(_) | Item::Files | Item::PatternTools => None,
+        Item::Clip(_) | Item::Tile(_) | Item::Tools(_) | Item::Files | Item::PatternTools | Item::Synth(_) => None,
+    }
+}
+
+/// The name the panels show: an insert without one of its own goes by its channel's.
+fn shown_name(project: &daw_model::Project, item: Item) -> Option<String> {
+    match item {
+        Item::Insert(id) => Some(project.insert_label(id)),
+        _ => name(project, item).map(str::to_owned),
     }
 }
 
 /// Rename an item as one undo step. Blank or unchanged names do nothing.
 pub fn rename(app: &mut App, item: Item, new: &str) {
     let new = new.trim();
-    if new.is_empty() || name(&app.project, item).is_none_or(|old| old == new) {
+    if new.is_empty() || shown_name(&app.project, item).is_none_or(|old| old == new) {
         return;
     }
     app.checkpoint();
@@ -110,7 +122,7 @@ pub fn update(app: &mut App, message: Message) -> Task {
                     if !app.layout().leaves().contains(&tile) { return Task::none(); }
                     app.layout_mut().focused = tile;
                 }
-                Item::Pattern(_) | Item::Automation(_) | Item::Files | Item::PatternTools => {}
+                Item::Pattern(_) | Item::Automation(_) | Item::Files | Item::PatternTools | Item::Synth(_) => {}
             }
             app.menu = Some(Menu { item, at, rename: None, selected: None });
         }
@@ -130,9 +142,19 @@ pub fn update(app: &mut App, message: Message) -> Task {
                 return update(app, Message::Choose(Box::new(message)));
             }
         }
+        Message::OpenRename(item) => {
+            let _ = update(app, Message::Open(item));
+            return update(app, Message::Rename);
+        }
         Message::Rename => {
             let Some(menu) = &mut app.menu else { return Task::none() };
-            menu.rename = name(&app.project, menu.item).map(str::to_owned);
+            menu.rename = shown_name(&app.project, menu.item);
+            // Typing replaces the whole name; an arrow key or click edits it.
+            if let Some(name) = &menu.rename {
+                let edit = app.ui.field(INPUT);
+                edit.replace_text(name);
+                edit.anchor = 0;
+            }
             return Task::focus(INPUT);
         }
         Message::Input(text) => {
@@ -187,7 +209,7 @@ fn entries(item: Item) -> Vec<(&'static str, AppMessage)> {
             ("Recover backup…", AppMessage::Action(Action::Recover)),
             ("Package project…", AppMessage::Action(Action::Pack)),
         ],
-        Item::Tools(_) | Item::PatternTools => Vec::new(),
+        Item::Tools(_) | Item::PatternTools | Item::Synth(_) => Vec::new(),
         Item::Insert(_) | Item::Automation(_) => Vec::new(),
     }
 }
@@ -224,7 +246,7 @@ fn entry(label: &str, shortcut: Option<String>, message: AppMessage, selected: b
 }
 
 pub fn view(app: &App, menu: &Menu) -> El {
-    let width = if matches!(menu.item, Item::Tools(_) | Item::PatternTools) { 400.0 } else { WIDTH };
+    let width = if matches!(menu.item, Item::Tools(_) | Item::PatternTools | Item::Synth(_)) { 400.0 } else { WIDTH };
     let width = width.min((app.window.width - 16.0).max(1.0));
     let (body, height) = match &menu.rename {
         Some(new) => {
@@ -256,6 +278,11 @@ pub fn view(app: &App, menu: &Menu) -> El {
             }
             if menu.item == Item::PatternTools {
                 return popup(app, menu, col().padding(10.0).child(app.pattern_tools()), width, 160.0);
+            }
+            if let Item::Synth(id) = menu.item {
+                let params = app.project.channel(id).and_then(|c| match c.source { daw_model::Source::Synth(params) => Some(params), _ => None });
+                let body = params.map_or_else(col, |params| panels::parameters::synth_view(app, id, params));
+                return popup(app, menu, body, width, 170.0);
             }
             let mut list = col().gap(1.0).padding(4.0);
             let rename = name(&app.project, menu.item).is_some();

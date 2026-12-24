@@ -58,6 +58,17 @@ impl TimeView {
         TimeView { scale: (f64::from(width.max(1.0)) / beats) as f32, scroll: 0.0 }.clamped()
     }
 
+    /// Scroll so the playhead stays in view while it plays: turn the page
+    /// when it runs off `width` pixels, or go back with it when it loops.
+    /// A playhead that was already out of view is left there, so scrolling
+    /// away to edit elsewhere holds. `None` when the view stays.
+    pub fn follow(self, width: f32, before: f64, now: f64) -> Option<Self> {
+        let shown = self.scroll..self.scroll + self.ticks(width);
+        if !shown.contains(&before) || shown.contains(&now) { return None; }
+        // A little of what came before stays in sight.
+        Some(TimeView { scroll: (now - self.ticks(width) * 0.05).max(0.0), ..self })
+    }
+
     fn clamped(self) -> Self {
         TimeView { scale: self.scale.clamp(MIN_SCALE, MAX_SCALE), ..self }
     }
@@ -260,6 +271,21 @@ pub fn draw_start_marker(frame: &mut Frame, view: TimeView, left: f32, height: f
     frame.fill_rectangle(Point::new(x, RULER_HEIGHT), Size::new(1.0, height - RULER_HEIGHT), theme::ACCENT.alpha(0.35));
 }
 
+/// The handle in the ruler that changes a pattern's or clip's length.
+pub fn draw_end_handle(frame: &mut Frame, x: f32, lit: bool) {
+    let color = if lit { theme::TEXT } else { theme::TEXT_DIM };
+    frame.fill_rectangle(Point::new(x - 1.0, 0.0), Size::new(2.0, RULER_HEIGHT), color);
+    frame.round_rectangle(Point::new(x - 3.0, 5.0), Size::new(6.0, RULER_HEIGHT - 11.0), 2.0, color);
+}
+
+/// The box being dragged around items.
+pub fn draw_box(frame: &mut Frame, a: Point, b: Point) {
+    let at = Point::new(a.x.min(b.x), a.y.min(b.y));
+    let size = Size::new((a.x - b.x).abs(), (a.y - b.y).abs());
+    frame.fill_rectangle(at, size, theme::BRIGHT.alpha(0.08));
+    frame.stroke_rectangle(at, size, Stroke::default().with_color(theme::TEXT_DIM).with_width(1.0));
+}
+
 /// Text helper for canvases.
 pub fn label(frame: &mut Frame, content: impl Into<String>, position: Point, color: Color) {
     frame.fill_text(Text { content: content.into(), position, color, size: theme::SMALL });
@@ -364,6 +390,17 @@ mod tests {
         pick(&mut selected, 1, Pick::Toggle);
         pick(&mut selected, 3, Pick::Toggle);
         assert_eq!(selected, vec![1]);
+    }
+
+    #[test]
+    fn following_turns_the_page_only_for_a_playhead_that_was_in_view() {
+        let view = TimeView { scale: 96.0, scroll: 1000.0 };
+        let width = view.x(2000.0);
+        assert_eq!(view.follow(width, 1500.0, 1510.0), None);
+        let next = view.follow(width, 1995.0, 2005.0).unwrap();
+        assert!(next.scroll > 1900.0 && next.scroll < 2005.0);
+        assert_eq!(view.follow(width, 1995.0, 0.0).unwrap().scroll, 0.0, "a loop goes back with it");
+        assert_eq!(view.follow(width, 3000.0, 3010.0), None, "a view scrolled away stays");
     }
 
     #[test]

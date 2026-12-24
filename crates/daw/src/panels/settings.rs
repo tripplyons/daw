@@ -50,6 +50,8 @@ pub enum Message {
     MidiRescan,
     Autosave(u64),
     UiScale(u16),
+    Hints(bool),
+    FollowPlayhead(bool),
     TailText(Tail, String),
     TailDone(Tail),
     Capture(&'static str),
@@ -94,6 +96,14 @@ pub fn update(app: &mut App, message: Message) {
             app.menu = None;
             app.config.ui_scale = scale;
             app.save_config(format!("UI scale {scale}%"));
+        }
+        Message::Hints(on) => {
+            app.config.hints = on;
+            app.save_config(format!("mouse hints {}", if on { "on" } else { "off" }));
+        }
+        Message::FollowPlayhead(on) => {
+            app.config.follow_playhead = on;
+            app.save_config(format!("follow playhead {}", if on { "on" } else { "off" }));
         }
         Message::TailText(tail, value) => app.settings.tail_text = Some((tail, value)),
         Message::TailDone(tail) => {
@@ -150,8 +160,13 @@ pub fn key(app: &mut App, event: &Event) {
 const SCROLLING: &[(&str, &str)] = &[
     ("Scroll", "Scroll up and down"),
     ("Shift+Scroll, or swipe sideways", "Scroll sideways"),
-    (if cfg!(target_os = "macos") { "Cmd+Scroll" } else { "Ctrl+Scroll" }, "Zoom time"),
+    (if cfg!(target_os = "macos") { "Cmd+Scroll, or pinch" } else { "Ctrl+Scroll" }, "Zoom time"),
     ("Alt+Scroll", "Zoom height (keys, tracks, values)"),
+    ("Middle-button drag", "Move the view"),
+    ("Drag past an edge", "Scroll while dragging"),
+    ("Alt+Scroll over a slider", "Change its value in small steps"),
+    ("Shift while dragging a slider", "Move it in fine steps"),
+    ("Escape while dragging", "Cancel the drag"),
     ("Alt+Shift+Scroll over a note", "Change note velocity"),
 ];
 
@@ -167,6 +182,10 @@ fn form_row(name: &str, control: El) -> El {
     row().w_full().min_h(34.0).gap(12.0).center_y()
         .child(text(name.to_string()).font(theme::BODY).color(C.text_dim).w(NAME_WIDTH).single_line())
         .child(control)
+}
+
+fn on_off(on: bool, help: &str, message: fn(bool) -> AppMessage) -> El {
+    widgets::segmented(vec![("On".into(), on, message(true), help.into()), ("Off".into(), !on, message(false), help.into())])
 }
 
 fn heading(name: &str) -> El {
@@ -213,6 +232,8 @@ pub fn view(app: &App) -> El {
         .child(form_row("Interface size", row().gap(8.0).center_y()
             .child(pick_sized("ui-scale", crate::config::UI_SCALES.iter().map(|s| format!("{s}%")).collect(), Some(format!("{}%", app.config.ui_scale)), "Scale", 80.0,
                 |s: String| Message::UiScale(s.trim_end_matches('%').parse().unwrap_or(100)).into()))))
+        .child(form_row("Mouse hints", on_off(app.config.hints, "Say at the bottom of the window what the mouse does where it is", |on| Message::Hints(on).into())))
+        .child(form_row("Follow playhead", on_off(app.config.follow_playhead, "Scroll the playlist, piano roll, and automation editor to keep the playhead in view", |on| Message::FollowPlayhead(on).into())))
         .child(form_row("Autosave", pick_sized("autosave", vec!["Off".to_string(), "Every minute".into(), "Every 2 minutes".into(), "Every 5 minutes".into(), "Every 10 minutes".into()],
             Some(match app.config.autosave_minutes { 0 => "Off".to_string(), 1 => "Every minute".into(), m => format!("Every {m} minutes") }), "Autosave", 150.0,
             |s: String| Message::Autosave(match s.as_str() { "Off" => 0, "Every minute" => 1, s => s.split(' ').nth(1).and_then(|n| n.parse().ok()).unwrap_or(5) }).into())));
@@ -237,7 +258,7 @@ pub fn view(app: &App) -> El {
         list = list.child(binding_row(app, binding.id, binding.label));
     }
     // Scrolling is fixed; list it next to the editable keys.
-    list = list.child(heading("Scrolling"));
+    list = list.child(heading("Scrolling and dragging"));
     for (combo, action) in SCROLLING {
         list = list.child(row().w_full().min_h(26.0).gap(12.0).center_y().px(6.0)
             .child(text(*action).font(theme::BODY).color(C.text).w(NAME_WIDTH - 6.0))
